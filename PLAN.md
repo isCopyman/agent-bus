@@ -58,7 +58,7 @@ agent 调用 recv --wait --all
   -> 空邮箱：默认每 1 秒做一次 WAL/autocommit SELECT
   -> 有候选：短条件 UPDATE 重验可领取谓词并 claim
   -> 返回正文/附件，CLI 同步 ACK
-  -> 一条消息或超时后本次调用结束
+  -> 当前批消息、owed 提醒或超时后本次调用结束
 ```
 
 没有 wait 时不发生投递，消息安静地留在 pending。agent 下次醒来执行：
@@ -66,6 +66,11 @@ agent 调用 recv --wait --all
 ```text
 owed + 本批 messages -> 整体查看、处理/回复 -> 需要继续协作时再次 recv --wait --all
 ```
+
+wait 应尽量作为 agent/UI 层的前台阻塞调用：当前回合必须保持打开，并持续轮询同一
+工具句柄直到返回。禁止在 wait 进程仍活跃时结束回合、把它当后台任务，或声称后台
+完成会自动唤醒模型。若运行时无法维持前台阻塞，返回用户前必须取消 wait；下次真实
+唤醒后再查 owed/inbox。只有 owed 时必须先处理，禁止立即重挂形成热循环。
 
 空轮询只读，不长期持有 SQLite 事务。未来若实测需要，可用 daemon 内存 condition
 替换轮询；它只是性能优化，不能新增持久 wait/在线状态，也不能改变客户端协议。

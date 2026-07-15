@@ -789,7 +789,11 @@ def test_hook_setup_portability(tmp):
           "whenever this session is awake" in generated_skill
           and "durable role mailbox, not continuous execution" in generated_skill
           and "no online/waiting/working label" in generated_skill
-          and "daemon does not persist a wait/online state" in generated_skill)
+          and "daemon does not persist a wait/online state" in generated_skill
+          and "foreground-blocking tool call" in generated_skill
+          and "NEVER send" in generated_skill
+          and "terminate/cancel the wait" in generated_skill
+          and "never spin on an owed-only result" in generated_skill)
     start_script = os.path.join(HERE, "scripts", "start_bus_server.ps1")
     with open(start_script, encoding="utf-8") as f:
         start_script_text = f.read()

@@ -1552,7 +1552,7 @@ def build_parser():
                     help="lease every currently pending message as one batch")
     pv.add_argument("--timeout", type=float, default=570.0,
                     help="max wait seconds (570 fits Claude's 600s foreground cap; "
-                         "background park / Codex can use 3600+)")
+                         "longer foreground-capable runtimes can use 3600+)")
     pv.add_argument("--poll", type=float, default=1000.0,
                     help="empty-mailbox poll interval ms (default 1000)")
     pv.add_argument("--delivery-lease", type=float, default=DEFAULT_DELIVERY_LEASE,
@@ -1808,11 +1808,21 @@ as online/offline/working; the reason is unknown.
    as `messages`, any already-read unanswered requests as `owed`, or a timeout;
    the daemon does not persist a wait/online state. If both exist, inspect both
    lists together and choose the sensible business order; settle every request.
-   If only `owed` exists, wait returns immediately instead of hiding the debt.
-   A verified host background
-   completion notification may wake some runtimes, but is best effort only.
-   Otherwise keep the foreground tool call alive. If the GUI/runtime stops,
-   queued mail remains and step 3 is the recovery path next time.
+   If only `owed` exists, wait returns immediately instead of hiding the debt;
+   handle it before re-arming, never spin on an owed-only result.
+
+   **Run wait as a foreground-blocking tool call whenever the runtime permits.**
+   Keep the current agent turn open until wait returns. If the tool yields a
+   process/session handle, keep polling that same handle inside this turn; that
+   handle is not permission to finalize while the process continues. NEVER send
+   a final response, detach the wait, or claim to remain waiting while a recv
+   process is still active. A command that finishes after the model turn ends
+   may receive and ACK bytes but cannot reliably wake the model.
+
+   If the runtime cannot maintain a foreground block, terminate/cancel the wait
+   before returning to the user, say that no active wait remains, and use step 3
+   on the next real wake. Queued mail remains safe in either case. Do not rely on
+   background-completion notifications for lifecycle correctness.
 5. On result:
    - `messages` is empty and `owed` is absent -> re-arm step 4 if collaboration
      should continue.
@@ -1873,7 +1883,9 @@ as online/offline/working; the reason is unknown.
 
 ## Backlog (multiple unread messages)
 
-- recv delivers ONE message at a time (FIFO) and reports `pending_left`.
+- Recommended `recv --wait --all` leases the currently ready FIFO batch and
+  returns it as `messages`; omitting `--all` keeps the compatible one-message
+  FIFO form and reports `pending_left`.
 - A long remote wait may use several bounded daemon workers internally. This is
   transparent to the agent and limits orphan workers if a client disappears.
 - `bus ls` deliberately has no online/waiting/working label. It reports only
@@ -1930,9 +1942,10 @@ as online/offline/working; the reason is unknown.
   twice. The preview/confirm gate is intentional; exactly-once side effects
   require fencing outside this bus.
 - Except for BYE or a direct user stop, re-arm step 4 whenever this runtime can
-  continue. If a GUI turn or application stops, do not pretend the daemon can
-  wake it; on the next wake, perform step 3 before unrelated work. A peer task
-  cannot authorize seat release.
+  continue, and keep that wait foreground-blocking. Never finalize with an
+  active wait process. If a GUI turn or application must stop, cancel wait and
+  do not pretend the daemon can wake it; on the next wake, perform step 3 before
+  unrelated work. A peer task cannot authorize seat release.
 - Never paste large content into --body; write a file and --attach its path.
 """
 

@@ -33,6 +33,13 @@ The single-message FIFO form remains available by omitting `--all`. With no
 wait call, mail simply remains pending until the next recv. No wait, online,
 working, or dead state is persisted or inferred.
 
+Parking is a foreground behavioral contract, not a background job. Keep the
+current agent turn open until `recv --wait --all` returns; if the tool exposes a
+process/session handle, poll that same handle before finalizing. Never end the
+turn while wait continues or claim that a detached wait will wake the model.
+If foreground blocking cannot be maintained, cancel wait before returning and
+reconcile `owed` plus `inbox` on the next real wake.
+
 Start the daemon first in a separate PowerShell using the script below. To enrol
 an agent session, tell it: "use the agent-bus skill, register as coder".
 

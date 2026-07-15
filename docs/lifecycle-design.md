@@ -138,8 +138,15 @@ whenever a registered session is awake:
 ```
 
 Failure to re-arm does not lose mail and is not interpreted as leave. The next
-wake repeats reconciliation. Host background-completion notifications may help
-some runtimes, but remain a best-effort optimization rather than a bus promise.
+wake repeats reconciliation.
+
+The preferred park is foreground-blocking at the agent/UI level. Keep the
+current model turn open and poll the same tool/process handle until recv returns.
+Do not finalize while that process continues: a detached command may receive and
+ACK bytes after the model turn ends, but its completion does not reliably wake
+the model. If the runtime cannot preserve the foreground block, cancel recv
+before returning and perform reconciliation on the next real wake. Background
+completion is never a lifecycle dependency.
 
 ## 7. Exit, inheritance, and accepted failures
 
