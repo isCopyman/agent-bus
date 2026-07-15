@@ -1,6 +1,6 @@
 [project]
 name = "agent-bus"
-version = "0.2.0"
+version = "0.4.0"
 description = "squad-style minimal CLI message bus for agent collaboration"
 readme = "README.md"
 license = {file = "LICENSE"}

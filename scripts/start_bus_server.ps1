@@ -1,5 +1,5 @@
 param(
-    [string]$ListenAddress = "0.0.0.0",
+    [string]$ListenAddress = "127.0.0.1",
     [int]$Port = 7777,
     [string]$TokenFile = (Join-Path $HOME ".agent-bus\token"),
     [string]$Db = "",

@@ -5,7 +5,8 @@ Design: one thin authenticated HTTP daemon owns the SQLite broker. Every agent
 uses the same HTTP interface, including agents on the daemon's own machine.
 Identity = (project, role): project is an isolated group (WeChat-group style),
 role is the addressable name inside it. Cross-project messaging is explicit
-via "project:role" addressing. Liveness derives from last_seen.
+via "project:role" addressing. The daemon reports durable mailbox facts and
+last bus interaction; it never guesses whether a GUI agent is alive or waiting.
 
 Stdlib only. See PLAN.md for the full design.
 """
@@ -25,18 +26,22 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-DEFAULT_TTL = float(os.environ.get("BUS_TTL", "90"))  # alive if now-last_seen < TTL
+DEFAULT_TTL = float(os.environ.get("BUS_TTL", "90"))  # compatibility only; not liveness
 DEFAULT_PROJECT = "default"
 DEFAULT_DAEMON_URL = "http://127.0.0.1:7777"
 MIN_SESSION_PREFIX = 6
-SCHEMA_VERSION = 1
-VERSION = "0.2.0"
+SCHEMA_VERSION = 3
+VERSION = "0.4.0"
+PROTOCOL_VERSION = 4
+DEFAULT_RECV_SLICE = 30.0
+DEFAULT_DELIVERY_LEASE = 60.0
 REMOTE_COMMANDS = {
     "register", "ls", "send", "recv", "ack", "requeue", "inbox", "owed",
     "leave", "quit", "eject", "gc", "hook-context",
@@ -65,7 +70,8 @@ def _init_schema(conn):
         cols = [r[1] for r in conn.execute("PRAGMA table_info(identities_v1)")]
         if "session_id" not in cols:
             conn.execute("ALTER TABLE identities_v1 ADD COLUMN session_id TEXT")
-            conn.commit()
+        _ensure_message_delivery_columns(conn)
+        conn.commit()
         return
     have_old = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='identities'"
@@ -91,7 +97,12 @@ def _init_schema(conn):
             needs_reply  INTEGER DEFAULT 1,
             in_reply_to  INTEGER,
             created      REAL NOT NULL,
-            consumed_at  REAL             -- NULL = pending
+            consumed_at  REAL,            -- legacy mirror of acked_at
+            claimed_at   REAL,
+            lease_until  REAL,
+            acked_at     REAL,
+            attempts     INTEGER NOT NULL DEFAULT 0,
+            abandoned_at REAL
         );
         CREATE INDEX IF NOT EXISTS idx_inbox_v1
             ON messages_v1(project, to_role, consumed_at, id);
@@ -117,8 +128,37 @@ def _init_schema(conn):
             conn.execute("DROP TABLE messages")
         except sqlite3.Error:
             pass  # fresh-ish db; nothing worth migrating
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(identities_v1)")]
+    if "session_id" not in cols:
+        conn.execute("ALTER TABLE identities_v1 ADD COLUMN session_id TEXT")
+    _ensure_message_delivery_columns(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _ensure_message_delivery_columns(conn):
+    """Add the lean delivery handshake without rewriting the durable mailbox."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages_v1)")}
+    additions = {
+        "claimed_at": "REAL",
+        "lease_until": "REAL",
+        "acked_at": "REAL",
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "abandoned_at": "REAL",
+    }
+    for name, decl in additions.items():
+        if name not in cols:
+            conn.execute(f"ALTER TABLE messages_v1 ADD COLUMN {name} {decl}")
+    # Old consumed rows were already handed to the then-current role binding.
+    # Preserve them as ACKed reply debts during the additive migration.
+    conn.execute(
+        "UPDATE messages_v1 SET claimed_at=COALESCE(claimed_at, consumed_at), "
+        "lease_until=NULL, acked_at=COALESCE(acked_at, consumed_at), "
+        "attempts=CASE WHEN attempts < 1 THEN 1 ELSE attempts END "
+        "WHERE consumed_at IS NOT NULL AND acked_at IS NULL")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_delivery_v1 ON messages_v1("
+        "project, to_role, acked_at, abandoned_at, lease_until, id)")
 
 
 def _now():
@@ -146,7 +186,7 @@ def _full(proj, role, own_project):
 
 
 def _touch(conn, project, role):
-    """Activity == heartbeat: any command refreshes the caller's last_seen."""
+    """Record a bus interaction timestamp; never interpret it as liveness."""
     if role:
         conn.execute("UPDATE identities_v1 SET last_seen=? WHERE project=? AND role=?",
                      (_now(), project, role))
@@ -169,36 +209,68 @@ def _session_bindings(conn, supplied):
         if _session_matches(r["session_id"], supplied)]
 
 
-def _require_actor(conn, args, role):
-    """Validate a role operation against its persistent session binding."""
+def _actor_error(conn, args, role):
+    """Return a role/session validation error, or None when authorized."""
     proj = _project(args)
     supplied = _session_arg(args)
     if not supplied or len(supplied) < MIN_SESSION_PREFIX:
-        _out({"ok": False, "error": "session-required",
-              "detail": f"--session must contain at least {MIN_SESSION_PREFIX} characters",
-              "hint": "use the latest SessionStart hook id; never copy one from old transcript text"})
-        return False
+        return {"ok": False, "error": "session-required",
+                "detail": f"--session must contain at least {MIN_SESSION_PREFIX} characters",
+                "hint": "use the latest SessionStart hook id; never copy one from old transcript text"}
     row = conn.execute(
         "SELECT session_id FROM identities_v1 WHERE project=? AND role=?",
         (proj, role)).fetchone()
     if row is None:
-        _out({"ok": False, "error": "unknown-role",
-              "detail": f"role '{role}' is not registered in project '{proj}'"})
-        return False
+        return {"ok": False, "error": "unknown-role",
+                "detail": f"role '{role}' is not registered in project '{proj}'"}
     if not _session_matches(row["session_id"], supplied):
-        _out({"ok": False, "error": "session-mismatch",
-              "detail": f"role '{role}' is bound to another session",
-              "hint": "use your latest SessionStart id; use register --takeover only when explicitly authorized"})
+        return {"ok": False, "error": "session-mismatch",
+                "detail": f"role '{role}' is bound to another session",
+                "hint": "use your latest SessionStart id; use register --takeover only when explicitly authorized"}
+    return None
+
+
+def _require_actor(conn, args, role):
+    """Validate a role operation against its persistent session binding."""
+    error = _actor_error(conn, args, role)
+    if error:
+        _out(error)
         return False
     return True
 
 
-def _owed_count(conn, project, role):
+def _owed_rows(conn, project, role):
     return conn.execute(
-        "SELECT COUNT(*) FROM messages_v1 m WHERE m.project=? AND m.to_role=? "
-        "AND m.needs_reply=1 AND m.consumed_at IS NOT NULL AND m.body != 'BYE' "
-        "AND NOT EXISTS (SELECT 1 FROM messages_v1 x WHERE x.in_reply_to = m.id)",
-        (project, role)).fetchone()[0]
+        "SELECT m.* FROM messages_v1 m WHERE m.project=? AND m.to_role=? "
+        "AND m.needs_reply=1 AND m.acked_at IS NOT NULL AND m.abandoned_at IS NULL "
+        "AND m.body != 'BYE' "
+        "AND NOT EXISTS (SELECT 1 FROM messages_v1 x WHERE x.in_reply_to=m.id "
+        "AND x.project=COALESCE(m.from_project,m.project) "
+        "AND x.to_role=m.from_role "
+        "AND COALESCE(x.from_project,x.project)=m.project "
+        "AND x.from_role=m.to_role) ORDER BY m.id",
+        (project, role)).fetchall()
+
+
+def _owed_count(conn, project, role):
+    return len(_owed_rows(conn, project, role))
+
+
+def _pending_request_count(conn, project, role):
+    return conn.execute(
+        "SELECT COUNT(*) FROM messages_v1 WHERE project=? AND to_role=? "
+        "AND needs_reply=1 AND body != 'BYE' AND acked_at IS NULL "
+        "AND abandoned_at IS NULL", (project, role)).fetchone()[0]
+
+
+def _delivery_state(row, now=None):
+    if row["abandoned_at"] is not None:
+        return "abandoned"
+    if row["acked_at"] is not None:
+        return "acked"
+    if row["claimed_at"] is None:
+        return "pending"
+    return "leased" if (row["lease_until"] or 0) > (now or _now()) else "lease-expired"
 
 
 def _msg_dict(row, own_project):
@@ -221,7 +293,62 @@ def _msg_dict(row, own_project):
                            f"--reply-to {row['id']} --session <latest-prefix> ...")
     else:
         d["needs_reply"] = False  # notification: no reply expected
+    state = _delivery_state(row)
+    d["delivery"] = {
+        "state": state,
+        "attempt": int(row["attempts"] or 0),
+        "redelivered": int(row["attempts"] or 0) > 1,
+    }
+    if state in ("leased", "lease-expired"):
+        d["delivery"]["lease_until"] = row["lease_until"]
+        d["delivery"]["ack_required"] = True
+        d["delivery"]["ack_hint"] = (
+            f"bus ack {row['id']} --attempt {int(row['attempts'] or 0)} "
+            "--as <role> --session <latest-prefix>")
+    if row["acked_at"] is not None:
+        d["delivery"]["acked_at"] = row["acked_at"]
+    if row["abandoned_at"] is not None:
+        d["delivery"]["abandoned_at"] = row["abandoned_at"]
     return d
+
+
+def _binding_release_effects(conn, project, role, reason):
+    """Release only work provably owned by one binding; preserve the role mailbox."""
+    t = _now()
+    leased = conn.execute(
+        "SELECT id FROM messages_v1 WHERE project=? AND to_role=? "
+        "AND acked_at IS NULL AND abandoned_at IS NULL "
+        "AND claimed_at IS NOT NULL", (project, role)).fetchall()
+    conn.execute(
+        "UPDATE messages_v1 SET claimed_at=NULL, lease_until=NULL "
+        "WHERE project=? AND to_role=? AND acked_at IS NULL "
+        "AND abandoned_at IS NULL", (project, role))
+    owed = _owed_rows(conn, project, role)
+    for msg in owed:
+        conn.execute("UPDATE messages_v1 SET abandoned_at=? WHERE id=?", (t, msg["id"]))
+        if msg["from_role"]:
+            conn.execute(
+                "INSERT INTO messages_v1(project, to_role, from_project, from_role, body, "
+                "needs_reply, in_reply_to, created) VALUES(?,?,?,?,?,?,?,?)",
+                (msg["from_project"] or project, msg["from_role"], project, role,
+                 f"request {msg['id']} was abandoned because {project}:{role} {reason}",
+                 0, msg["id"], t))
+    pending = conn.execute(
+        "SELECT m.* FROM messages_v1 m WHERE m.project=? AND m.to_role=? "
+        "AND m.acked_at IS NULL AND m.abandoned_at IS NULL "
+        "AND m.needs_reply=1 AND m.body != 'BYE' ORDER BY m.id",
+        (project, role)).fetchall()
+    for msg in pending:
+        if msg["from_role"]:
+            conn.execute(
+                "INSERT INTO messages_v1(project, to_role, from_project, from_role, body, "
+                "needs_reply, in_reply_to, created) VALUES(?,?,?,?,?,?,?,?)",
+                (msg["from_project"] or project, msg["from_role"], project, role,
+                 f"seat {project}:{role} {reason}; request {msg['id']} remains queued "
+                 "for a future holder of that role",
+                 0, None, t))
+    return {"requeued_leases": len(leased), "abandoned_debts": len(owed),
+            "pending_preserved": len(pending)}
 
 
 # ---- commands ----
@@ -244,6 +371,10 @@ def cmd_register(conn, args):
               "detail": f"register requires --session with at least {MIN_SESSION_PREFIX} characters",
               "hint": "use the id in the latest SessionStart hook notice"})
         return
+    # Serialize the check-and-bind sequence. Without this write reservation,
+    # two first-time registrations could both pass the role/session checks
+    # before either UPSERT became visible.
+    conn.execute("BEGIN IMMEDIATE")
     cur = conn.execute(
         "SELECT instance, last_seen, session_id FROM identities_v1 "
         "WHERE project=? AND role=?",
@@ -252,6 +383,7 @@ def cmd_register(conn, args):
                  if (r["project"], r["role"]) != (proj, args.role)]
     if elsewhere:
         other = elsewhere[0]
+        conn.rollback()
         _out({"ok": False, "error": "session-in-use",
               "detail": f"this session is already bound to "
                         f"'{other['project']}:{other['role']}'",
@@ -259,11 +391,16 @@ def cmd_register(conn, args):
         return
     if cur is not None and not args.takeover:
         if not _session_matches(cur["session_id"], supplied):
+            conn.rollback()
             _out({"ok": False, "error": "role-taken",
                   "detail": f"'{args.role}' in project '{proj}' belongs to another session",
                   "hint": f"pick another role (e.g. {args.role}-2) or use "
                           "--takeover only when explicitly authorized"})
             return
+    takeover_effects = None
+    if cur is not None and args.takeover and not _session_matches(cur["session_id"], supplied):
+        takeover_effects = _binding_release_effects(
+            conn, proj, args.role, "was taken over")
     inst = uuid.uuid4().hex[:12]
     # A short prefix may authenticate an existing binding but must never shorten it.
     stored_session = (cur["session_id"] if cur is not None
@@ -278,7 +415,8 @@ def cmd_register(conn, args):
     conn.commit()
     _out({"ok": True, "project": proj, "role": args.role, "instance": inst,
           "session_bound": True,
-          "takeover": bool(cur is not None and args.takeover) or None})
+          "takeover": bool(cur is not None and args.takeover) or None,
+          "takeover_effects": takeover_effects})
 
 
 def cmd_ls(conn, args):
@@ -293,21 +431,30 @@ def cmd_ls(conn, args):
             (proj,)).fetchall()
     items = []
     for r in rows:
-        left = r["last_seen"] <= 0
-        age = t - r["last_seen"]
-        unread = conn.execute(
+        explicitly_left = r["last_seen"] <= 0
+        age = None if explicitly_left else t - r["last_seen"]
+        pending = conn.execute(
             "SELECT COUNT(*) FROM messages_v1 WHERE project=? AND to_role=? "
-            "AND consumed_at IS NULL", (r["project"], r["role"])).fetchone()[0]
+            "AND acked_at IS NULL AND abandoned_at IS NULL "
+            "AND (claimed_at IS NULL OR lease_until<=?)",
+            (r["project"], r["role"], t)).fetchone()[0]
+        leased = conn.execute(
+            "SELECT COUNT(*) FROM messages_v1 WHERE project=? AND to_role=? "
+            "AND acked_at IS NULL AND abandoned_at IS NULL "
+            "AND claimed_at IS NOT NULL AND lease_until>?",
+            (r["project"], r["role"], t)).fetchone()[0]
         items.append({
             "project": r["project"], "role": r["role"], "instance": r["instance"],
-            "state": "online" if (not left) and age < args.ttl else "offline",
-            "alive": (not left) and age < args.ttl,
-            "age_s": None if left else round(age, 1),
-            "unread": unread,
+            "explicitly_left": explicitly_left,
+            "last_activity_at": None if explicitly_left else r["last_seen"],
+            "last_activity_age_s": None if age is None else round(age, 1),
+            "pending": pending,
+            "leased": leased,
             "owed": _owed_count(conn, r["project"], r["role"]),
         })
     _out({"ok": True, "project": ("*" if args.all else proj),
-          "ttl_s": args.ttl, "identities": items})
+          "identities": items,
+          "note": "wait and runtime liveness are intentionally not persisted or inferred"})
 
 
 def cmd_send(conn, args):
@@ -326,6 +473,22 @@ def cmd_send(conn, args):
         targets = [(proj, r["role"]) for r in rows]
     else:
         targets = [_parse_addr(args.to, proj)]
+    if args.reply_to:
+        original = conn.execute(
+            "SELECT project, to_role, from_project, from_role FROM messages_v1 "
+            "WHERE id=?", (args.reply_to,)).fetchone()
+        expected_target = None if original is None or not original["from_role"] else (
+            original["from_project"] or original["project"], original["from_role"])
+        is_original_recipient = (
+            original is not None
+            and (original["project"], original["to_role"]) == (proj, args.sender)
+        )
+        if (not is_original_recipient or len(targets) != 1
+                or targets[0] != expected_target):
+            _out({"ok": False, "error": "invalid-reply-route",
+                  "detail": "--reply-to must be sent by the original recipient "
+                            "back to the original sender"})
+            return
     # reply obligation: default expects reply; --notify = FYI; a --reply-to
     # message defaults to NOT expecting another reply (no infinite ack ping-pong)
     needs_reply = 0 if (args.notify or (args.reply_to and not args.force_needs_reply)) else 1
@@ -367,65 +530,130 @@ def cmd_send(conn, args):
 
 
 def cmd_recv(conn, args):
-    """Take ONE pending message (FIFO). Transactional claim prevents double-consume."""
+    """Lease ONE queued message (FIFO); the client ACKs after receiving bytes."""
     proj = _project(args)
     if not _require_actor(conn, args, args.role):
         return
     deadline = _now() + args.timeout if args.wait else _now()
     poll_s = max(args.poll, 50) / 1000.0
-    last_touch = 0.0
+    with conn:
+        _touch(conn, proj, args.role)
+    debts = _owed_rows(conn, proj, args.role) if args.wait else []
     while True:
-        with conn:
-            row = conn.execute(
-                "UPDATE messages_v1 SET consumed_at=? WHERE id = ("
-                "  SELECT id FROM messages_v1 WHERE project=? AND to_role=?"
-                "  AND consumed_at IS NULL ORDER BY id LIMIT 1) RETURNING *",
-                (_now(), proj, args.role)).fetchone()
-            if row is not None or _now() - last_touch >= 5.0:
-                _touch(conn, proj, args.role)  # heartbeat, throttled while idle-polling
-                last_touch = _now()
-        if row is not None:
+        now = _now()
+        # Empty waiting is a read-only poll under WAL. Only a real candidate
+        # enters the brief atomic UPDATE, so idle waiters do not hold a writer.
+        candidates = conn.execute(
+            "SELECT id FROM messages_v1 WHERE project=? AND to_role=? "
+            "AND acked_at IS NULL AND abandoned_at IS NULL "
+            "AND (claimed_at IS NULL OR lease_until<=?) ORDER BY id"
+            + ("" if args.all else " LIMIT 1"),
+            (proj, args.role, now)).fetchall()
+        rows = []
+        if candidates:
+            with conn:
+                for candidate in candidates:
+                    row = conn.execute(
+                        "UPDATE messages_v1 SET claimed_at=?, lease_until=?, "
+                        "attempts=attempts+1 "
+                        "WHERE id=? AND acked_at IS NULL AND abandoned_at IS NULL "
+                        "AND (claimed_at IS NULL OR lease_until<=?) RETURNING *",
+                        (now, now + args.delivery_lease,
+                         candidate["id"], now)).fetchone()
+                    if row is not None:
+                        rows.append(row)
+        if rows:
             left = conn.execute(
                 "SELECT COUNT(*) FROM messages_v1 WHERE project=? AND to_role=? "
-                "AND consumed_at IS NULL", (proj, args.role)).fetchone()[0]
-            out = {"ok": True, "msg": _msg_dict(row, proj), "pending_left": left}
-            if left:
+                "AND acked_at IS NULL AND abandoned_at IS NULL "
+                "AND (claimed_at IS NULL OR lease_until<=?)",
+                (proj, args.role, _now())).fetchone()[0]
+            delivered = [_msg_dict(row, proj) for row in rows]
+            out = ({"ok": True, "messages": delivered, "pending_left": left}
+                   if args.all else
+                   {"ok": True, "msg": delivered[0], "pending_left": left})
+            if debts:
+                out["owed"] = [_msg_dict(row, proj) for row in debts]
+                out["note"] = (
+                    "review both owed and newly delivered mail; settle every request")
+            elif left:
                 out["note"] = (f"{left} more unread; run `bus inbox --session "
                                "<latest-prefix>` to peek "
                                "for urgent/superseding ones before long work")
             _out(out)
             return
+        if debts:
+            empty_key = {"messages": []} if args.all else {"msg": None}
+            _out({"ok": True, **empty_key,
+                  "owed": [_msg_dict(row, proj) for row in debts],
+                  "note": "reply to these ACKed requests before waiting again"})
+            return
         if _now() >= deadline:
-            _out({"ok": True, "msg": None,
+            empty_key = {"messages": []} if args.all else {"msg": None}
+            _out({"ok": True, **empty_key,
                   "note": "no message; call recv again to keep waiting"})
             return
-        time.sleep(poll_s)
+        # Never let a coarse mailbox poll outlive this recv call's logical
+        # deadline. This also keeps daemon-side bounded recv slices bounded
+        # when the normal poll interval is longer than the slice.
+        time.sleep(min(poll_s, max(0.0, deadline - _now())))
 
 
 def cmd_ack(conn, args):
     if not _require_actor(conn, args, args.role):
         return
     proj = _project(args)
-    row = conn.execute(
-        "SELECT consumed_at FROM messages_v1 WHERE id=? AND project=? AND to_role=?",
-        (args.msgid, proj, args.role)).fetchone()
-    ok = row is not None and row["consumed_at"] is not None
-    _out({"ok": ok, "msgid": args.msgid,
-          "note": None if ok else "unknown or not-yet-consumed message id"})
+    t = _now()
+    cur = conn.execute(
+        "UPDATE messages_v1 SET acked_at=?, consumed_at=?, lease_until=NULL "
+        "WHERE id=? AND project=? AND to_role=? AND attempts=? "
+        "AND claimed_at IS NOT NULL AND acked_at IS NULL "
+        "AND abandoned_at IS NULL",
+        (t, t, args.msgid, proj, args.role, args.attempt))
+    if cur.rowcount:
+        _touch(conn, proj, args.role)
+    conn.commit()
+    if not cur.rowcount:
+        row = conn.execute(
+            "SELECT attempts, claimed_at, acked_at, abandoned_at "
+            "FROM messages_v1 WHERE id=? AND project=? AND to_role=?",
+            (args.msgid, proj, args.role)).fetchone()
+        if row is None:
+            _out({"ok": False, "error": "unknown-message", "msgid": args.msgid})
+        elif row["acked_at"] is not None and int(row["attempts"] or 0) == args.attempt:
+            _out({"ok": True, "msgid": args.msgid, "attempt": args.attempt,
+                  "already_acked": True})
+        elif int(row["attempts"] or 0) != args.attempt:
+            _out({"ok": False, "error": "stale-delivery-attempt",
+                  "msgid": args.msgid,
+                  "expected_attempt": int(row["attempts"] or 0)})
+        else:
+            _out({"ok": False, "error": "not-leased", "msgid": args.msgid})
+        return
+    _out({"ok": True, "msgid": args.msgid, "attempt": args.attempt,
+          "acked_at": t,
+          "meaning": "the client received the message bytes; model work is not implied"})
 
 
 def cmd_requeue(conn, args):
-    """Crash recovery: put a consumed-but-unhandled message back to pending."""
+    """Manual recovery: release this session's unACKed delivery lease."""
     if not _require_actor(conn, args, args.role):
         return
     proj = _project(args)
-    cur = conn.execute(
-        "UPDATE messages_v1 SET consumed_at=NULL WHERE id=? AND project=? "
-        "AND to_role=? AND consumed_at IS NOT NULL",
-        (args.msgid, proj, args.role))
+    sql = (
+        "UPDATE messages_v1 SET claimed_at=NULL, lease_until=NULL "
+        "WHERE id=? AND project=? AND to_role=? AND acked_at IS NULL "
+        "AND abandoned_at IS NULL AND claimed_at IS NOT NULL"
+    )
+    params = [args.msgid, proj, args.role]
+    if args.attempt is not None:
+        sql += " AND attempts=?"
+        params.append(args.attempt)
+    cur = conn.execute(sql, params)
     conn.commit()
-    _out({"ok": cur.rowcount > 0, "msgid": args.msgid,
-          "note": "back in queue" if cur.rowcount else "unknown or still pending id"})
+    _out({"ok": bool(cur.rowcount), "msgid": args.msgid,
+          "note": "back in queue" if cur.rowcount
+          else "unknown, ACKed, stale attempt, or owned by another delivery"})
 
 
 def cmd_inbox(conn, args):
@@ -433,7 +661,8 @@ def cmd_inbox(conn, args):
     if not _require_actor(conn, args, args.role):
         return
     rows = conn.execute(
-        "SELECT * FROM messages_v1 WHERE project=? AND to_role=? AND consumed_at IS NULL "
+        "SELECT * FROM messages_v1 WHERE project=? AND to_role=? "
+        "AND acked_at IS NULL AND abandoned_at IS NULL "
         "ORDER BY id", (proj, args.role)).fetchall()
     _touch(conn, proj, args.role)
     conn.commit()
@@ -441,15 +670,11 @@ def cmd_inbox(conn, args):
 
 
 def cmd_owed(conn, args):
-    """Derived reply-debt: consumed messages to me expecting a reply I never sent."""
+    """Derived reply-debt: ACKed requests to me that have no reply."""
     proj = _project(args)
     if not _require_actor(conn, args, args.role):
         return
-    rows = conn.execute(
-        "SELECT m.* FROM messages_v1 m WHERE m.project=? AND m.to_role=? "
-        "AND m.needs_reply=1 AND m.consumed_at IS NOT NULL AND m.body != 'BYE' "
-        "AND NOT EXISTS (SELECT 1 FROM messages_v1 r WHERE r.in_reply_to = m.id) "
-        "ORDER BY m.id", (proj, args.role)).fetchall()
+    rows = _owed_rows(conn, proj, args.role)
     _touch(conn, proj, args.role)
     conn.commit()
     _out({"ok": True, "owed": [_msg_dict(r, proj) for r in rows],
@@ -461,11 +686,13 @@ def cmd_leave(conn, args):
     if not _require_actor(conn, args, args.role):
         return
     cur = conn.execute(
-        "UPDATE identities_v1 SET last_seen=0 WHERE project=? AND role=?",
+        "UPDATE identities_v1 SET last_seen=0 "
+        "WHERE project=? AND role=?",
         (proj, args.role))
     conn.commit()
     _out({"ok": True, "project": proj, "role": args.role,
-          "offline": cur.rowcount > 0})
+          "explicitly_left": cur.rowcount > 0,
+          "note": "the seat remains bound; no runtime liveness is inferred"})
 
 
 def cmd_quit(conn, args):
@@ -473,18 +700,28 @@ def cmd_quit(conn, args):
     proj = _project(args)
     if not _require_actor(conn, args, args.role):
         return
+    row = conn.execute(
+        "SELECT session_id FROM identities_v1 WHERE project=? AND role=?",
+        (proj, args.role)).fetchone()
     debts = _owed_count(conn, proj, args.role)
-    if debts and not args.force:
-        _out({"ok": False, "error": "reply-debt",
-              "detail": f"role '{args.role}' still owes {debts} replies",
-              "hint": "reply first, or repeat quit with --force for an explicit abandoned exit"})
+    pending_requests = _pending_request_count(conn, proj, args.role)
+    if (debts or pending_requests) and not args.force:
+        _out({"ok": False, "error": "unresolved-requests",
+              "detail": f"role '{args.role}' has {pending_requests} queued requests "
+                        f"and {debts} ACKed reply debts",
+              "hint": "drain/reply first, or repeat quit with --force; queued mail is preserved"})
         return
+    effects = None
+    if args.force:
+        effects = _binding_release_effects(
+            conn, proj, args.role, "quit with --force")
     cur = conn.execute(
         "DELETE FROM identities_v1 WHERE project=? AND role=?", (proj, args.role))
     conn.commit()
     _out({"ok": True, "project": proj, "role": args.role,
-          "quit": cur.rowcount > 0, "forced": bool(args.force and debts) or None,
-          "abandoned_debts": debts if args.force else 0})
+          "quit": cur.rowcount > 0, "forced": bool(args.force) or None,
+          "release_effects": effects,
+          "note": "unACKed mail remains in the role mailbox for a future same-name holder"})
 
 
 def cmd_eject(conn, args):
@@ -521,15 +758,21 @@ def cmd_eject(conn, args):
                            "detail": f"seat '{row['project']}:{row['role']}' was targeted twice"})
             continue
         seen.add(key)
-        unread = conn.execute(
+        now = _now()
+        pending = conn.execute(
             "SELECT COUNT(*) FROM messages_v1 WHERE project=? AND to_role=? "
-            "AND consumed_at IS NULL", key).fetchone()[0]
-        age = _now() - row["last_seen"] if row["last_seen"] > 0 else None
+            "AND acked_at IS NULL AND abandoned_at IS NULL "
+            "AND (claimed_at IS NULL OR lease_until<=?)", (*key, now)).fetchone()[0]
+        leased = conn.execute(
+            "SELECT COUNT(*) FROM messages_v1 WHERE project=? AND to_role=? "
+            "AND acked_at IS NULL AND abandoned_at IS NULL "
+            "AND claimed_at IS NOT NULL AND lease_until>?", (*key, now)).fetchone()[0]
         resolved.append({
             "target": target, "project": row["project"], "role": row["role"],
             "session_prefix": row["session_id"][:12],
-            "state": "online" if age is not None and age < args.ttl else "offline",
-            "unread": unread, "owed": _owed_count(conn, *key),
+            "explicitly_left": row["last_seen"] <= 0,
+            "last_activity_at": row["last_seen"] if row["last_seen"] > 0 else None,
+            "pending": pending, "leased": leased, "owed": _owed_count(conn, *key),
             "_session_id": row["session_id"],
         })
     if issues:
@@ -547,6 +790,8 @@ def cmd_eject(conn, args):
         return
     removed = 0
     for item in resolved:
+        item["release_effects"] = _binding_release_effects(
+            conn, item["project"], item["role"], "was ejected by the user")
         removed += conn.execute(
             "DELETE FROM identities_v1 WHERE project=? AND role=? AND session_id=?",
             (item["project"], item["role"], item["_session_id"])).rowcount
@@ -556,18 +801,28 @@ def cmd_eject(conn, args):
               "detail": "a seat changed during eject; nothing was ejected"})
         return
     conn.commit()
+    public = [{k: v for k, v in item.items() if not k.startswith("_")}
+              for item in resolved]
     _out({"ok": True, "action": "ejected", "count": removed,
           "ejected": public})
 
 
 def cmd_gc(conn, args):
-    """Prune old consumed messages and orphaned blobs; seats persist until quit."""
+    """Prune old terminal messages and orphaned blobs; seats/pending mail persist."""
     cutoff = _now() - args.days * 86400
     dm = conn.execute(
-        "DELETE FROM messages_v1 WHERE consumed_at IS NOT NULL AND consumed_at < ? "
-        "AND NOT (needs_reply=1 AND body != 'BYE' AND NOT EXISTS "
-        "  (SELECT 1 FROM messages_v1 r WHERE r.in_reply_to = messages_v1.id))",
-        (cutoff,)).rowcount  # unanswered debts are never pruned
+        "DELETE FROM messages_v1 WHERE "
+        "(abandoned_at IS NOT NULL AND abandoned_at < ?) OR "
+        "(acked_at IS NOT NULL AND acked_at < ? "
+        " AND NOT (needs_reply=1 AND body != 'BYE' AND abandoned_at IS NULL "
+        " AND NOT EXISTS (SELECT 1 FROM messages_v1 r "
+        "                 WHERE r.in_reply_to=messages_v1.id "
+        "                 AND r.project=COALESCE(messages_v1.from_project,"
+        "                                        messages_v1.project) "
+        "                 AND r.to_role=messages_v1.from_role "
+        "                 AND COALESCE(r.from_project,r.project)=messages_v1.project "
+        "                 AND r.from_role=messages_v1.to_role)))",
+        (cutoff, cutoff)).rowcount  # unanswered debts are never pruned
     referenced = set()
     for (a,) in conn.execute(
             "SELECT attachments FROM messages_v1 WHERE attachments IS NOT NULL"):
@@ -647,6 +902,30 @@ def _strip_transport_args(argv):
     return result
 
 
+def _canonicalize_attachment_args(argv):
+    """Normalize --attach=value so remote uploads always have a value index."""
+    result = []
+    for item in argv:
+        if item.startswith("--attach="):
+            result.extend(["--attach", item.split("=", 1)[1]])
+        else:
+            result.append(item)
+    return result
+
+
+def _attachment_value_indices(argv):
+    """Return canonical --attach value indexes or reject malformed argv."""
+    indexes = []
+    for i, item in enumerate(argv):
+        if item.startswith("--attach="):
+            raise ValueError("remote --attach must use an uploaded placeholder")
+        if item == "--attach":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise ValueError("--attach is missing its uploaded value")
+            indexes.append(i + 1)
+    return indexes
+
+
 def _http_context(ca):
     return ssl.create_default_context(cafile=os.path.expanduser(ca)) if ca else None
 
@@ -720,23 +999,115 @@ def _remote_timeout(argv):
     return timeout
 
 
+def _replace_option(argv, flag, value):
+    """Return argv with one canonical `flag value` pair."""
+    result = []
+    found = False
+    skip = False
+    for item in argv:
+        if skip:
+            skip = False
+            continue
+        if item == flag:
+            if not found:
+                result.extend([flag, str(value)])
+                found = True
+            skip = True
+        elif item.startswith(flag + "="):
+            if not found:
+                result.extend([flag, str(value)])
+                found = True
+        else:
+            result.append(item)
+    if not found:
+        result.extend([flag, str(value)])
+    return result
+
+
+def _remote_request(args, token, command, argv, stdin_text, uploads):
+    payload = json.dumps({"command": command, "argv": argv,
+                          "stdin": stdin_text, "uploads": uploads,
+                          "client_protocol": PROTOCOL_VERSION}).encode("utf-8")
+    with _http_call(args.url, "/v1/command", token, data=payload, ca=args.ca,
+                    timeout=_remote_timeout(argv)) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _delivered_messages(parsed):
+    if not isinstance(parsed, dict):
+        return []
+    batch = parsed.get("messages")
+    if isinstance(batch, list):
+        return [msg for msg in batch if isinstance(msg, dict)]
+    msg = parsed.get("msg")
+    return [msg] if isinstance(msg, dict) else []
+
+
+def _remote_ack_deliveries(args, token, parsed):
+    results = []
+    for msg in _delivered_messages(parsed):
+        delivery = msg.get("delivery")
+        if not isinstance(delivery, dict) or not delivery.get("ack_required"):
+            continue
+        ack_argv = [
+            "ack", str(msg["id"]), "--attempt", str(delivery["attempt"]),
+            "--as", args.role, "--project", _project(args),
+            "--session", _session_arg(args),
+        ]
+        result = _remote_request(args, token, "ack", ack_argv, "", [])
+        try:
+            ack = json.loads(result.get("stdout") or "{}")
+        except json.JSONDecodeError:
+            ack = {"ok": False, "error": "invalid-ack-response",
+                   "stderr": result.get("stderr")}
+        results.append(ack)
+    return results
+
+
 def _remote_command(args, raw_argv):
     token = _token_from_env_or_file(args.client_token_file)
     if not token:
         _out({"ok": False, "error": "network-token-required",
               "hint": "set BUS_TOKEN or BUS_TOKEN_FILE; do not put tokens in chat"})
         return 2
+    try:
+        with _http_call(args.url, "/v1/health", token, ca=args.ca,
+                        timeout=10) as response:
+            health = json.loads(response.read().decode("utf-8"))
+        if health.get("protocol") != PROTOCOL_VERSION:
+            _out({"ok": False, "error": "protocol-mismatch",
+                  "client_protocol": PROTOCOL_VERSION,
+                  "server_protocol": health.get("protocol"),
+                  "server_version": health.get("version"),
+                  "hint": "upgrade/restart daemon and clients together before retrying"})
+            return 2
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError,
+            ValueError, json.JSONDecodeError) as e:
+        _out({"ok": False, "error": "protocol-preflight-failed",
+              "detail": str(e), "url": args.url})
+        return 2
     if args.db:
         _out({"ok": False, "error": "remote-db-conflict",
               "detail": "--db cannot be used with BUS_URL/--url; the server owns SQLite"})
         return 2
-    argv = _strip_transport_args(list(raw_argv))
+    argv = _canonicalize_attachment_args(_strip_transport_args(list(raw_argv)))
+    # Parser defaults based on the client environment must be made explicit in
+    # the forwarded argv; the daemon intentionally runs with its own sanitized
+    # environment.
+    if args.cmd != "eject":
+        argv = _replace_option(argv, "--project", _project(args))
+    actor_commands = {
+        "register", "send", "recv", "ack", "requeue", "inbox", "owed",
+        "leave", "quit",
+    }
+    if args.cmd in actor_commands and _session_arg(args):
+        argv = _replace_option(argv, "--session", _session_arg(args))
+    if args.cmd == "send" and args.sender:
+        argv = _replace_option(argv, "--from", args.sender)
     uploads = []
     max_bytes = int(float(os.environ.get("BUS_MAX_ATTACHMENT_MB", "64")) * 1024 * 1024)
-    for i, item in enumerate(argv[:-1]):
-        if item != "--attach":
-            continue
-        path = os.path.abspath(argv[i + 1])
+    for i in _attachment_value_indices(argv):
+        path = os.path.abspath(argv[i])
         if not os.path.isfile(path):
             _out({"ok": False, "error": "attachment-not-found", "path": path})
             return 2
@@ -747,31 +1118,67 @@ def _remote_command(args, raw_argv):
             return 2
         with open(path, "rb") as f:
             encoded = base64.b64encode(f.read()).decode("ascii")
-        uploads.append({"index": i + 1, "name": os.path.basename(path),
+        uploads.append({"index": i, "name": os.path.basename(path),
                         "data": encoded})
-        argv[i + 1] = f"__agent_bus_upload_{len(uploads) - 1}__"
+        argv[i] = f"__agent_bus_upload_{len(uploads) - 1}__"
     stdin_text = ""
     if args.cmd == "hook-context" and not sys.stdin.isatty():
         stdin_text = sys.stdin.read()
-    payload = json.dumps({"command": args.cmd, "argv": argv,
-                          "stdin": stdin_text, "uploads": uploads}).encode("utf-8")
+    sliced_recv = args.cmd == "recv" and args.wait
+    deadline = time.monotonic() + max(0.0, args.timeout) if sliced_recv else None
+    client_slice = max(0.1, float(os.environ.get(
+        "BUS_REMOTE_RECV_SLICE", DEFAULT_RECV_SLICE)))
     try:
-        with _http_call(args.url, "/v1/command", token, data=payload, ca=args.ca,
-                        timeout=_remote_timeout(argv)) as response:
-            result = json.loads(response.read().decode("utf-8"))
-        stdout = result.get("stdout", "")
-        if stdout.strip():
-            try:
-                parsed = json.loads(stdout)
-                _download_remote_attachments(parsed, args.url, token, args.ca)
+        while True:
+            request_argv = argv
+            if sliced_recv:
+                remaining = max(0.0, deadline - time.monotonic())
+                request_argv = _replace_option(
+                    argv, "--timeout", min(client_slice, remaining))
+            result = _remote_request(
+                args, token, args.cmd, request_argv, stdin_text, uploads)
+            stdout = result.get("stdout", "")
+            parsed = None
+            if stdout.strip():
+                try:
+                    parsed = json.loads(stdout)
+                except json.JSONDecodeError:
+                    pass
+            if (sliced_recv and int(result.get("code", 1)) == 0
+                    and isinstance(parsed, dict) and parsed.get("ok")
+                    and not _delivered_messages(parsed) and not parsed.get("owed")
+                    and time.monotonic() < deadline):
+                continue
+            delivery_failed = False
+            if parsed is not None:
+                try:
+                    _download_remote_attachments(parsed, args.url, token, args.ca)
+                except (OSError, ValueError, urllib.error.HTTPError,
+                        urllib.error.URLError) as e:
+                    msg = parsed.get("msg") if isinstance(parsed, dict) else None
+                    parsed["delivery_error"] = {
+                        "detail": str(e),
+                        "msgid": msg.get("id") if isinstance(msg, dict) else None,
+                        "attempt": ((msg.get("delivery") or {}).get("attempt")
+                                    if isinstance(msg, dict) else None),
+                        "action": "delivery was not ACKed; retry later or use the "
+                                  "message's ack_hint to accept an incomplete delivery",
+                    }
+                    delivery_failed = True
+                if not delivery_failed and args.cmd == "recv":
+                    acks = _remote_ack_deliveries(args, token, parsed)
+                    failed_acks = [ack for ack in acks if not ack.get("ok")]
+                    if failed_acks:
+                        parsed["delivery_ack_errors"] = failed_acks
+                        parsed["warning"] = (
+                            "message bytes arrived but ACK failed; affected msgids may be redelivered")
+                        delivery_failed = True
                 stdout = json.dumps(parsed, ensure_ascii=False) + "\n"
-            except json.JSONDecodeError:
-                pass
-        if stdout:
-            sys.stdout.write(stdout)
-        if result.get("stderr"):
-            sys.stderr.write(result["stderr"])
-        return int(result.get("code", 1))
+            if stdout:
+                sys.stdout.write(stdout)
+            if result.get("stderr"):
+                sys.stderr.write(result["stderr"])
+            return 2 if delivery_failed else int(result.get("code", 1))
     except urllib.error.HTTPError as e:
         try:
             detail = json.loads(e.read().decode("utf-8"))
@@ -823,6 +1230,7 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
         if path == "/v1/health":
             self._json(200, {"ok": True, "backend": "http-server",
                              "version": VERSION, "schema": SCHEMA_VERSION,
+                             "protocol": PROTOCOL_VERSION,
                              "time": _now()})
             return
         prefix = "/v1/blob/"
@@ -874,6 +1282,11 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._json(400, {"ok": False, "error": "bad-json"})
             return
+        if request.get("client_protocol") != PROTOCOL_VERSION:
+            self._json(409, {"ok": False, "error": "protocol-mismatch",
+                             "server_protocol": PROTOCOL_VERSION,
+                             "client_protocol": request.get("client_protocol")})
+            return
         command = request.get("command")
         argv = request.get("argv")
         if command not in REMOTE_COMMANDS or not isinstance(argv, list):
@@ -893,9 +1306,38 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
         if parsed.cmd != command:
             self._json(403, {"ok": False, "error": "command-mismatch"})
             return
+        uploads = request.get("uploads") or []
+        try:
+            if not isinstance(uploads, list):
+                raise ValueError("uploads must be a list")
+            attachment_indexes = _attachment_value_indices(argv) if command == "send" else []
+            if command != "send" and uploads:
+                raise ValueError("uploads are allowed only for send --attach")
+            seen_upload_indexes = set()
+            for ordinal, upload in enumerate(uploads):
+                if not isinstance(upload, dict):
+                    raise ValueError("each upload must be an object")
+                index = int(upload["index"])
+                if index in seen_upload_indexes:
+                    raise ValueError("duplicate upload index")
+                seen_upload_indexes.add(index)
+                if index not in attachment_indexes:
+                    raise ValueError("upload index is not a --attach value")
+                if argv[index] != f"__agent_bus_upload_{ordinal}__":
+                    raise ValueError("upload placeholder does not match its envelope")
+            if seen_upload_indexes != set(attachment_indexes):
+                raise ValueError("every remote --attach must have exactly one upload")
+        except (KeyError, TypeError, ValueError) as e:
+            self._json(400, {"ok": False, "error": "invalid-remote-attachments",
+                             "detail": str(e)})
+            return
+        if command == "recv" and parsed.wait:
+            argv = _replace_option(
+                argv, "--timeout",
+                min(max(0.0, parsed.timeout), self.server.recv_slice))
         try:
             with tempfile.TemporaryDirectory(prefix="agent-bus-upload-") as tmp:
-                for upload in request.get("uploads") or []:
+                for upload in uploads:
                     index = int(upload["index"])
                     if index < 0 or index >= len(argv):
                         raise ValueError("bad upload argv index")
@@ -951,6 +1393,8 @@ def cmd_serve(args):
     server.token = token or ""
     server.db_path = os.path.abspath(db_path)
     server.command_timeout = args.command_timeout
+    server.recv_slice = max(0.1, min(
+        args.recv_slice, max(0.1, args.command_timeout - 1.0)))
     server.max_request_bytes = int(args.max_request_mb * 1024 * 1024)
     server.verbose = args.verbose
     scheme = "http"
@@ -965,6 +1409,7 @@ def cmd_serve(args):
         scheme = "https"
     _out({"ok": True, "serving": f"{scheme}://{args.listen}:{args.port}",
           "db": server.db_path, "auth": "disabled" if args.insecure else "token",
+          "recv_slice_s": server.recv_slice,
           "note": "Docker uses host.docker.internal; remote hosts should use a VPN or TLS"})
     try:
         server.serve_forever(poll_interval=0.2)
@@ -989,6 +1434,12 @@ def cmd_doctor(args):
             with _http_call(args.url, "/v1/health", token, ca=args.ca,
                             timeout=10) as response:
                 server = json.loads(response.read().decode("utf-8"))
+            if server.get("protocol") != PROTOCOL_VERSION:
+                _out({"ok": False, "error": "protocol-mismatch",
+                      "client_protocol": PROTOCOL_VERSION,
+                      "server_protocol": server.get("protocol"),
+                      "url": args.url, "client": client, "server": server})
+                return 2
             _out({"ok": True, "backend": "http", "url": args.url,
                   "client": client, "server": server})
             return 0
@@ -1073,7 +1524,7 @@ def build_parser():
                     help="seize a role owned by another session")
 
     pls = sub.add_parser("ls", parents=[common],
-                         help="list identities in my project (alive/unread/owed)")
+                         help="list seat, wait-channel, queue, and reply-debt facts")
     pls.add_argument("--all", action="store_true", help="all projects")
 
     ps = sub.add_parser("send", parents=[common],
@@ -1097,29 +1548,37 @@ def build_parser():
     pv = sub.add_parser("recv", parents=[common], help="take one pending message (FIFO)")
     pv.add_argument("--as", dest="role", required=True)
     pv.add_argument("--wait", action="store_true", help="block until message or timeout")
+    pv.add_argument("--all", action="store_true",
+                    help="lease every currently pending message as one batch")
     pv.add_argument("--timeout", type=float, default=570.0,
                     help="max wait seconds (570 fits Claude's 600s foreground cap; "
                          "background park / Codex can use 3600+)")
-    pv.add_argument("--poll", type=float, default=200.0, help="poll interval ms")
+    pv.add_argument("--poll", type=float, default=1000.0,
+                    help="empty-mailbox poll interval ms (default 1000)")
+    pv.add_argument("--delivery-lease", type=float, default=DEFAULT_DELIVERY_LEASE,
+                    help="seconds allowed for the client to ACK received bytes")
 
-    pa = sub.add_parser("ack", parents=[common], help="confirm a consumed message id")
+    pa = sub.add_parser("ack", parents=[common],
+                        help="confirm receipt of one exact delivery attempt")
     pa.add_argument("msgid", type=int)
+    pa.add_argument("--attempt", type=int, required=True)
     pa.add_argument("--as", dest="role", required=True)
 
     pq = sub.add_parser("requeue", parents=[common],
-                        help="put a consumed-but-unhandled message back (crash recovery)")
+                        help="release this role's unACKed delivery lease")
     pq.add_argument("msgid", type=int)
+    pq.add_argument("--attempt", type=int)
     pq.add_argument("--as", dest="role", required=True)
 
     pi = sub.add_parser("inbox", parents=[common], help="peek pending without consuming")
     pi.add_argument("--as", dest="role", required=True)
 
     po = sub.add_parser("owed", parents=[common],
-                        help="reply debts: consumed, reply-expected, unanswered")
+                        help="reply debts: ACKed, reply-expected, unanswered")
     po.add_argument("--as", dest="role", required=True)
 
     pl = sub.add_parser("leave", parents=[common],
-                        help="go offline but keep the session-bound role seat")
+                        help="record explicit departure but keep the session-bound role seat")
     pl.add_argument("--as", dest="role", required=True)
 
     px = sub.add_parser("quit", parents=[common], help="release a role seat permanently")
@@ -1135,7 +1594,7 @@ def build_parser():
                     help="perform the eject; default is preview only")
 
     pg = sub.add_parser("gc", parents=[common],
-                        help="prune old consumed messages and orphan blobs (never seats)")
+                        help="prune old terminal messages and orphan blobs (never seats/pending)")
     pg.add_argument("--days", type=float, default=7.0,
                     help="prune things older than N days (default 7)")
 
@@ -1173,6 +1632,8 @@ def build_parser():
     psv.add_argument("--tls-key", help="PEM private key")
     psv.add_argument("--command-timeout", type=float, default=3700.0,
                      help="maximum server-side command duration")
+    psv.add_argument("--recv-slice", type=float, default=DEFAULT_RECV_SLICE,
+                     help="maximum seconds for one server-side recv worker (default 30)")
     psv.add_argument("--max-request-mb", type=float, default=96.0,
                      help="maximum JSON request size including uploaded attachments")
     psv.add_argument("--verbose", action="store_true")
@@ -1190,9 +1651,10 @@ SKILL_MD = """---
 name: agent-bus
 description: >-
   Join the local agent message bus to collaborate with other agent sessions
-  (planner/coder/reviewer style). Use when asked to register on the bus,
-  join agent collaboration, or act as a bus role. Provides register, park
-  (blocking recv), reply, and clean exit protocol.
+  (planner/coder/reviewer style). Use when asked to register or join a bus role,
+  configure a Windows/Docker/remote client, deploy or diagnose the single
+  daemon, or manage bus lifecycle. Provides register, park (blocking recv),
+  reply, clean exit, installation, and operator protocols.
 ---
 
 # agent-bus protocol
@@ -1221,7 +1683,11 @@ Only `bus serve` opens `bus.db`; agents never open or mount it directly.
 ## Installation scope
 
 The `bus` executable is installed once per OS/container user. Skills and hooks
-have independent placement choices:
+have independent placement choices. For this deployment, prefer the global
+skill in every runtime and use project/SkillShare copies only when the user
+explicitly needs an isolated variant. Updating the Python package does **not**
+rewrite an already installed `SKILL.md`; rerun `bus setup --scope global` after
+each package upgrade:
 
 - `bus setup --scope global` installs the skill into the current user's
   standard Claude and Codex skill roots.
@@ -1239,7 +1705,88 @@ have independent placement choices:
 project. Never assume a host skill path is visible inside Docker or on a remote
 machine; run the relevant setup command inside each runtime/user environment.
 
+Hooks are optional integrations. `pip install` and plain `bus setup` NEVER
+install them. Do not run `bus setup --hooks` unless the user explicitly asks
+for hooks. A working bus client and the lifecycle below do not require hooks.
+
+## Configuration and secrets
+
+Keep connection discovery and secrets outside project repositories. Configure
+each runtime/user independently:
+
+- `~/.agent-bus/client.json` stores the daemon URL, a `token_file` path, and an
+  optional CA path. It stores paths and non-secret connection metadata, not the
+  token contents.
+- Keep the bearer token in a separate owner-readable file. Typical locations
+  are `~/.agent-bus/token` on Windows or a personal Linux account,
+  `/run/secrets/agent-bus-token` in Docker, and `/etc/agent-bus/token` for a
+  managed Linux service. Provision the same token out of band on each client;
+  never paste it into chat, logs, source control, or the skill.
+- The token belongs to one daemon deployment, not to a bus project. All logical
+  projects served by that daemon use the same transport credential. Only
+  independent daemon deployments need different tokens.
+- `BUS_PROJECT` (or `--project`) selects the group and is not a secret.
+- `BUS_SESSION` (or `--session`) is the current runtime session credential.
+  Trust only the latest session context; never persist it in `client.json` or
+  copy it from an older/forked transcript.
+
+Preferred per-runtime bootstrap:
+
+```text
+bus client-config --url <reachable-daemon-url> --token-file <runtime-token-path> [--ca <ca-path>]
+bus doctor
+```
+
+Prefer a mounted token file over `BUS_TOKEN`. Discovery precedence is CLI
+options, then `BUS_*` environment variables, then `client.json`, then platform
+defaults. Token precedence is `BUS_TOKEN`, `BUS_TOKEN_FILE`, configured
+`token_file`, then `~/.agent-bus/token`.
+
+## Daemon operator (explicit user authorization only)
+
+An ordinary client agent MUST NOT start, stop, expose, or reconfigure a daemon
+automatically. Do so only when the user explicitly designates this runtime as
+the server owner. Exactly one daemon owns the SQLite database; clients use HTTP
+and never share or mount `bus.db`.
+
+Before starting, provision an unguessable token of at least 24 characters in a
+separate token file. Do not print, paste, or commit it. For a local foreground
+server:
+
+```text
+bus serve --listen 127.0.0.1 --port 7777 --token-file <server-token-file>
+```
+
+From a Windows source checkout, the repository helper may be used instead:
+
+```text
+powershell -ExecutionPolicy Bypass -File ./scripts/start_bus_server.ps1
+```
+
+Keep the daemon in the foreground unless the user requests a service manager.
+Do not create a service, firewall rule, public listener, or public DNS entry
+without explicit authorization. Docker Desktop should first try
+`host.docker.internal` while the daemon remains on loopback. Bind `0.0.0.0`
+only when the target Docker/LAN runtime cannot reach loopback, and then require
+token auth plus a tightly scoped firewall. For remote clients, prefer a private
+VPN. If traffic crosses an untrusted network, require HTTPS; never expose
+bearer-token HTTP to the public Internet.
+
+Verify the server reports its serving URL, then configure each client with
+`bus client-config` and require `bus doctor` to pass before registration. Stop
+only the known user-owned foreground process (Ctrl+C) or its configured service
+manager; never kill an unknown process. If the daemon is unavailable and the
+user has not authorized server operation, report the condition instead of
+starting one implicitly.
+
 ## Lifecycle (follow exactly)
+
+The bus cannot control or reliably wake a GUI model runtime. It guarantees a
+durable role mailbox, not continuous execution. Your enforceable duty is:
+**whenever this session is awake, reconcile `owed`, then `inbox`, handle what
+you can, and re-enter `recv --wait --all` when collaboration should continue.** A
+missing wait never releases the seat or loses queued mail. Do not describe it
+as online/offline/working; the reason is unknown.
 
 1. Read the LATEST `[agent-bus]` SessionStart notice. Its session id is your
    credential. Never reuse an id copied from older transcript text (a fork gets
@@ -1251,28 +1798,36 @@ machine; run the relevant setup command inside each runtime/user environment.
      name: pick a different role (e.g. `<role>-2`) unless the user explicitly
       authorized you to seize it (then `--takeover` with your current id).
 2. Optionally see who is in the group: `bus ls`
-3. Park (standby):
-   - **Claude Code (preferred): BACKGROUND park.** Run
-      `bus recv --as <role> --project <project> --session <prefix> --wait --timeout 3600` with
-     `run_in_background: true`, then END your turn. You stay free; when a bus
-     message arrives the task-completion notification WAKES you automatically.
-     On wake: Read the task output file to get the message JSON, then step 4.
-   - If background bash is unavailable in your runtime, fall back to foreground.
-   - Codex / runtimes without background bash: FOREGROUND park —
-      `bus recv --as <role> --session <prefix> --wait --timeout 3600`
-      (Codex shell has no timeout).
-     Claude foreground fallback: `--timeout 570` inside Bash timeout 600000 ms.
-4. On result:
-   - `msg` is null -> immediately re-arm step 3 (next standby period).
-   - `msg.body` is "BYE" -> clear reply debts, run
-     `bus quit --as <role> --session <prefix>`, and stop. `quit` permanently
+3. Reconcile on every wake/resume:
+   - `bus owed --as <role> --project <project> --session <prefix>`; reply first.
+   - `bus inbox --as <role> --project <project> --session <prefix>`; inspect
+     queued work before starting something unrelated.
+4. Park when collaboration should continue:
+   `bus recv --as <role> --project <project> --session <prefix> --wait --all --timeout 3600`
+   This is a client-owned, one-shot pull. It returns all mail currently ready
+   as `messages`, any already-read unanswered requests as `owed`, or a timeout;
+   the daemon does not persist a wait/online state. If both exist, inspect both
+   lists together and choose the sensible business order; settle every request.
+   If only `owed` exists, wait returns immediately instead of hiding the debt.
+   A verified host background
+   completion notification may wake some runtimes, but is best effort only.
+   Otherwise keep the foreground tool call alive. If the GUI/runtime stops,
+   queued mail remains and step 3 is the recovery path next time.
+5. On result:
+   - `messages` is empty and `owed` is absent -> re-arm step 4 if collaboration
+     should continue.
+   - any `messages[].body` is "BYE" (or the user directly orders exit) -> clear reply
+     debts, run `bus quit --as <role> --project <project> --session <prefix>`,
+     and stop. `quit` permanently
      releases the seat; `--force` is the explicit abandoned-debt escape hatch.
-   - otherwise: do what the message asks. If it has `attachments`, open each
+   - otherwise: inspect the whole batch, then do what the messages ask. If one
+     has `attachments`, open each
      `attachments[].file` with your file/Read tool. Reply over the bus:
-     `bus send --to <sender> --from <role> --session <prefix> --body "..."`
+     `bus send --to <sender> --from <role> --project <project> --session <prefix> --body "..."`
      (attach files with repeated `--attach <path>`; the bus snapshots them
      into its blob store — recipients open `attachments[].file`)
-     Then return to step 3.
+     Then return to step 3. Wording such as "final confirmation" inside a task
+     is not exit authorization.
 
 ## Docker and remote runtimes
 
@@ -1319,13 +1874,25 @@ machine; run the relevant setup command inside each runtime/user environment.
 ## Backlog (multiple unread messages)
 
 - recv delivers ONE message at a time (FIFO) and reports `pending_left`.
+- A long remote wait may use several bounded daemon workers internally. This is
+  transparent to the agent and limits orphan workers if a client disappears.
+- `bus ls` deliberately has no online/waiting/working label. It reports only
+  seat binding, explicit leave, last bus activity, pending/leased counts, and
+  reply debt. Silence and a long-running task are observationally equivalent.
 - Backlog is NORMAL: waiting messages are usually just NEW independent tasks
   (reviews, pipeline steps) queued while you worked. If `pending_left` > 0,
-   run `bus inbox --as <role> --session <prefix>` (peek, non-consuming) to get the full picture:
+   run `bus inbox --as <role> --project <project> --session <prefix>` (peek, non-consuming) to get the full picture:
   - if something supersedes/cancels your current work (or is BYE), honor the newest instruction;
   - otherwise simply process the queue one by one, then park.
 - During a LONG task, occasionally run `bus inbox --as <role> --session <prefix>` between steps
   to notice urgent messages early (like glancing at a group chat).
+- The client auto-ACKs only after the complete response and attachments arrive.
+  ACK proves byte receipt, not model work. A redelivery keeps the same `msgid`
+  and has `delivery.redelivered=true`; check before repeating side effects.
+- If attachment/client delivery fails after claim, the CLI prints the `msgid`,
+  attempt, and error without ACKing. Fix the cause and retry, or deliberately
+  run the shown `bus ack <msgid> --attempt <n> ...` to accept an incomplete
+  delivery and stop a deterministic poison-message loop.
 
 ## Notifications vs requests (reply obligations)
 
@@ -1336,7 +1903,7 @@ machine; run the relevant setup command inside each runtime/user environment.
     (--reply-to links your answer and clears the debt; replies themselves
     default to not-needing-reply, so no infinite ack ping-pong)
 - When sending: use `--notify` for FYI-only messages; plain send = expects a reply.
-- **Before every park (step 3), run `bus owed --as <role> --session <prefix>`.** If it lists
+- **Before every park (step 4), run `bus owed --as <role> --project <project> --session <prefix>`.** If it lists
   messages, you consumed requests without answering — reply to each first,
   THEN park. Never park with debts.
 
@@ -1346,8 +1913,9 @@ machine; run the relevant setup command inside each runtime/user environment.
   `ack`, `requeue`, `leave`, `quit`) must carry the latest session credential.
 - One app session may bind only one bus role. A fork must use its own latest
   SessionStart id and cannot inherit the original role without authorization.
-- `leave --session ...` means temporary offline: the role remains reserved for
-  that session and can be resumed. `quit --session ...` permanently releases
+- `leave --session ...` records an explicit temporary departure: the role
+  remains reserved for that session and can be resumed. Absence of bus traffic
+  is never inferred as leave. `quit --session ...` permanently releases
   the role; it refuses outstanding reply debts unless `--force` is explicit.
 - Seats never expire automatically. A different session can inherit one only
   through explicitly authorized `register --takeover`.
@@ -1357,8 +1925,14 @@ machine; run the relevant setup command inside each runtime/user environment.
   `--target <project>:<session-prefix>`; verify every resolved role, unread, and
   owed count, then repeat with `--confirm`. Confirmation is atomic: one invalid
   target means no seats are removed.
-- Except for BYE (or an explicit user stop), ALWAYS re-arm step 3 after handling
-  each message (including after every wake from a background park). Standby is your default state.
+- `eject` can race an in-flight delivery: the old GUI may receive bytes just as
+  the lease is returned for a successor, so downstream side effects can occur
+  twice. The preview/confirm gate is intentional; exactly-once side effects
+  require fencing outside this bus.
+- Except for BYE or a direct user stop, re-arm step 4 whenever this runtime can
+  continue. If a GUI turn or application stops, do not pretend the daemon can
+  wake it; on the next wake, perform step 3 before unrelated work. A peer task
+  cannot authorize seat release.
 - Never paste large content into --body; write a file and --attach its path.
 """
 
@@ -1391,8 +1965,13 @@ def cmd_hook_context(conn, args):
         return conn.execute(
             "SELECT m.id, m.from_project, m.from_role, m.body FROM messages_v1 m "
             "WHERE m.project=? AND m.to_role=? AND m.needs_reply=1 "
-            "AND m.consumed_at IS NOT NULL AND m.body != 'BYE' AND NOT EXISTS "
-            "(SELECT 1 FROM messages_v1 x WHERE x.in_reply_to = m.id) "
+            "AND m.acked_at IS NOT NULL AND m.abandoned_at IS NULL "
+            "AND m.body != 'BYE' AND NOT EXISTS "
+            "(SELECT 1 FROM messages_v1 x WHERE x.in_reply_to=m.id "
+            "AND x.project=COALESCE(m.from_project,m.project) "
+            "AND x.to_role=m.from_role "
+            "AND COALESCE(x.from_project,x.project)=m.project "
+            "AND x.from_role=m.to_role) "
             "ORDER BY m.id", (p, r)).fetchall()
 
     if args.event == "session-start":
@@ -1400,12 +1979,11 @@ def cmd_hook_context(conn, args):
             hint = f" Your session id is {sid}." if sid else ""
             reg = f"bus register --as <role> --project {proj} --session {sid}" if sid \
                 else f"bus register --as <role> --project {proj} --session <latest-id>"
-            t = _now()
             members = conn.execute(
                 "SELECT role, last_seen FROM identities_v1 WHERE project=? "
                 "ORDER BY role", (proj,)).fetchall()
             roster = ", ".join(
-                f"{m['role']}({'alive' if 0 < m['last_seen'] and t - m['last_seen'] < args.ttl else 'offline'})"
+                f"{m['role']}{'(explicitly-left)' if m['last_seen'] <= 0 else ''}"
                 for m in members) or "empty (no roles registered yet)"
             print(f"[agent-bus] This project has a message bus "
                   f"(project={proj}).{hint} Current group: {roster}. "
@@ -1417,11 +1995,12 @@ def cmd_hook_context(conn, args):
         rproj, role = row["project"], row["role"]
         unread = conn.execute(
             "SELECT COUNT(*) FROM messages_v1 WHERE project=? AND to_role=? "
-            "AND consumed_at IS NULL", (rproj, role)).fetchone()[0]
+            "AND acked_at IS NULL AND abandoned_at IS NULL",
+            (rproj, role)).fetchone()[0]
         debts = owed_rows(rproj, role)
         lines = [f"[agent-bus] You are registered as '{role}' in bus project "
                  f"'{rproj}' (protocol: agent-bus skill).",
-                 f"live state: unread={unread}, reply-debts={len(debts)}"]
+                 f"mailbox facts: pending-or-leased={unread}, reply-debts={len(debts)}"]
         for m in debts:
             frm = _full(m["from_project"] or rproj, m["from_role"], rproj)
             lines.append(f"  - owe reply to msg {m['id']} from {frm}: "
@@ -1429,9 +2008,9 @@ def cmd_hook_context(conn, args):
         short_sid = sid[:MIN_SESSION_PREFIX]
         lines.append(f"current session credential: {short_sid}...; use this latest "
                      "SessionStart id, never one copied from older transcript text.")
-        lines.append(f"next: drain unread (bus recv --as {role} --project {rproj} "
+        lines.append(f"next: drain unread (bus recv --as {role} --project {rproj} --all "
                      f"--session {short_sid}), clear debts (--reply-to), then "
-                     "re-arm background park.")
+                      "re-arm recv --wait --all when ready.")
         print("\n".join(lines))
         return
 
@@ -1441,7 +2020,7 @@ def cmd_hook_context(conn, args):
         rproj, role = row["project"], row["role"]
         debts = owed_rows(rproj, role)
         if not debts:
-            return  # clean idle; background park handles delivery (stdout MUST stay empty)
+            return  # clean debt state (stdout MUST stay empty)
         if payload.get("stop_hook_active"):
             _sys.stderr.write(f"[agent-bus] {role} still owes {len(debts)} "
                               "replies but was already nudged once; allowing "
@@ -1454,8 +2033,8 @@ def cmd_hook_context(conn, args):
         _sys.stderr.write(
             f"[agent-bus] You owe {len(debts)} replies ({items}). Reply to each "
             f"(bus send --to <sender> --reply-to <id> --from {role} "
-            f"--session {sid[:MIN_SESSION_PREFIX]} --body ...), re-arm background "
-            "park, then stop.\n")
+            f"--session {sid[:MIN_SESSION_PREFIX]} --body ...), then re-arm "
+            "recv --wait --all if this runtime can continue.\n")
         _sys.exit(2)
 
 

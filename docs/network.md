@@ -98,7 +98,7 @@ bus client-config --url http://host.docker.internal:7777 \
 unset BUS_URL BUS_TOKEN BUS_TOKEN_FILE BUS_CA
 bus doctor
 bus register --as docker-coder --project demo --session <current-full-session-id>
-bus recv --as docker-coder --project demo --session <prefix> --wait --timeout 3600
+bus recv --as docker-coder --project demo --session <prefix> --wait --all --timeout 3600
 ```
 
 `bus doctor` must report `"backend": "http"` and the expected daemon URL.
@@ -167,7 +167,8 @@ The normal CLI is unchanged. Every client forwards these operations to the daemo
 `register`, `ls`, `send`, `recv`, `ack`, `requeue`, `inbox`, `owed`, `leave`,
 `quit`, `eject`, `gc`, and `hook-context`.
 
-`recv --wait` is an HTTP long-poll and preserves its requested timeout.
+`recv --wait --all` is the recommended HTTP long-poll: it returns the current
+ready batch plus any `owed` reminders and preserves its requested timeout.
 `send --attach` uploads a snapshot. On receive, each blob is downloaded into
 `BUS_DOWNLOAD_DIR` (default `~/.agent-bus/downloads`), verified by SHA-256, and
 the JSON `attachments[].file` value is rewritten to that local path. No Windows
@@ -241,4 +242,4 @@ and messaging remain fully usable without hook delivery.
 | Client tries to use `--db` | Only `bus serve` owns SQLite; point the client at the daemon URL. |
 | `session-mismatch` | Use the latest session id for this runtime; a fork cannot reuse the parent's role. |
 | Attachment path is missing | Set a writable `BUS_DOWNLOAD_DIR`; the client verifies and materializes blobs there. |
-| Long poll ends around an hour | Re-run `recv --wait`; the transport is deliberately bounded and reconnectable. |
+| Long poll ends around an hour | Re-run `recv --wait --all`; the transport is deliberately bounded and reconnectable. |
