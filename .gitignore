@@ -1,0 +1,21 @@
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+
+# Runtime state and deployment secrets must never enter the repository.
+.agent-bus/
+.env
+.env.*
+!.env.example
+token
+*.token
+*.key
+*.pem
+
+# Local project hook settings may contain machine-specific environment values.
+.claude/settings.local.json
