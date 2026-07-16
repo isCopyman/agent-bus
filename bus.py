@@ -38,7 +38,7 @@ DEFAULT_PROJECT = "default"
 DEFAULT_DAEMON_URL = "http://127.0.0.1:7777"
 MIN_SESSION_PREFIX = 6
 SCHEMA_VERSION = 3
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 PROTOCOL_VERSION = 4
 DEFAULT_RECV_SLICE = 30.0
 DEFAULT_DELIVERY_LEASE = 60.0
@@ -167,6 +167,17 @@ def _now():
 
 def _out(obj):
     print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _configure_stdio_utf8():
+    """Make redirected CLI output deterministic across Windows locales."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (OSError, ValueError):
+                pass
 
 
 def _project(args):
@@ -1742,6 +1753,11 @@ options, then `BUS_*` environment variables, then `client.json`, then platform
 defaults. Token precedence is `BUS_TOKEN`, `BUS_TOKEN_FILE`, configured
 `token_file`, then `~/.agent-bus/token`.
 
+The CLI contract is UTF-8 on stdout and stderr, including redirected output on
+Windows. Scripts and orchestration layers MUST decode bus output as UTF-8, not
+the host locale. Mojibake indicates a stale client/runtime; upgrade/reinstall
+the client instead of guessing an encoding or rewriting message contents.
+
 ## Daemon operator (explicit user authorization only)
 
 An ordinary client agent MUST NOT start, stop, expose, or reconfigure a daemon
@@ -2252,6 +2268,7 @@ def cmd_setup(conn, args):
 
 
 def main():
+    _configure_stdio_utf8()
     raw_argv = sys.argv[1:]
     args = build_parser().parse_args(raw_argv)
     args.db = getattr(args, "db", None)

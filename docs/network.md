@@ -169,6 +169,8 @@ The normal CLI is unchanged. Every client forwards these operations to the daemo
 
 `recv --wait --all` is the recommended HTTP long-poll: it returns the current
 ready batch plus any `owed` reminders and preserves its requested timeout.
+All CLI stdout/stderr is UTF-8 even when redirected on Windows. Decode JSON and
+diagnostics as UTF-8 in wrappers, scripts, and CI rather than using host locale.
 `send --attach` uploads a snapshot. On receive, each blob is downloaded into
 `BUS_DOWNLOAD_DIR` (default `~/.agent-bus/downloads`), verified by SHA-256, and
 the JSON `attachments[].file` value is rewritten to that local path. No Windows

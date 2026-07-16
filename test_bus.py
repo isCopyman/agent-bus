@@ -111,6 +111,27 @@ def test_name_validation(tmp):
     check("kebab/underscore role accepted", r["ok"])
 
 
+def test_utf8_redirected_output(tmp):
+    db = fresh_db(tmp, "t0-utf8")
+    bus(db, "register", "--as", "sender", "--project", "utf8")
+    bus(db, "register", "--as", "receiver", "--project", "utf8")
+    body = "中文消息：前台等待与批量收件"
+    bus(db, "send", "--to", "receiver", "--from", "sender",
+        "--project", "utf8", "--body", body, "--notify")
+    env = os.environ.copy()
+    for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA",
+                "BUS_CONFIG", "PYTHONUTF8", "PYTHONIOENCODING"):
+        env.pop(key, None)
+    env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": db})
+    received = subprocess.run(
+        [sys.executable, BUS, "recv", "--as", "receiver", "--project", "utf8",
+         "--session", "utf8-receiver-session"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    decoded = received.stdout.decode("utf-8")
+    check("redirected Chinese CLI output is valid UTF-8",
+          received.returncode == 0 and json.loads(decoded)["msg"]["body"] == body)
+
+
 def test_collision_guard(tmp):
     db = fresh_db(tmp, "t2")
     bus(db, "register", "--as", "coder", "--project", "g")
@@ -539,7 +560,7 @@ def test_http_transport(tmp):
                     "BUS_DOWNLOAD_DIR": os.path.join(tmp, "downloads")})
         doctor = bus_remote(env, "doctor")
         check("remote doctor reaches shared backend",
-              doctor["backend"] == "http" and doctor["server"]["version"] == "0.4.0")
+              doctor["backend"] == "http" and doctor["server"]["version"] == "0.4.1")
         config_path = os.path.join(tmp, "client.json")
         config_env = os.environ.copy()
         for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA",
@@ -779,7 +800,8 @@ def test_hook_setup_portability(tmp):
           and "belongs to one daemon deployment, not to a bus project"
           in generated_skill
           and "~/.agent-bus/client.json" in generated_skill
-          and "/run/secrets/agent-bus-token" in generated_skill)
+          and "/run/secrets/agent-bus-token" in generated_skill
+          and "CLI contract is UTF-8 on stdout and stderr" in generated_skill)
     check("generated skill gates daemon and hook activation",
           "ordinary client agent MUST NOT start" in generated_skill
           and "bus serve --listen 127.0.0.1" in generated_skill
@@ -850,7 +872,8 @@ def test_hook_setup_portability(tmp):
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
-        for fn in [test_register_ls_leave, test_name_validation, test_collision_guard,
+        for fn in [test_register_ls_leave, test_name_validation,
+                   test_utf8_redirected_output, test_collision_guard,
                    test_concurrent_register_guard,
                    test_session_auth_and_quit, test_admin_eject, test_isolation,
                    test_fifo_and_race, test_reply_obligations, test_requeue,

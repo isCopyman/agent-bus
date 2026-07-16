@@ -122,6 +122,8 @@ Docker Compose wiring, TLS, and troubleshooting are in
 `bus doctor` must report the shared `http` backend. `$BUS_URL`,
 `$BUS_TOKEN_FILE`, `$BUS_TOKEN`, `$BUS_CA`,
 and `$BUS_DOWNLOAD_DIR` are honored by every normal CLI command.
+CLI stdout/stderr is always UTF-8, including redirected Windows output; scripts
+and CI must decode it as UTF-8 rather than the host locale.
 For hooks and other sanitized runtimes, persist discovery instead of relying on
 environment inheritance:
 
