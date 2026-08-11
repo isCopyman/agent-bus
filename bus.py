@@ -1957,11 +1957,55 @@ as online/offline/working; the reason is unknown.
   the lease is returned for a successor, so downstream side effects can occur
   twice. The preview/confirm gate is intentional; exactly-once side effects
   require fencing outside this bus.
+- **Wait is the default state, not a one-shot action.** `recv --wait` ending
+  (messages arrived or timeout) is NOT permission to stop listening. Unless you
+  receive BYE or the user orders exit, immediately re-enter `recv --wait --all`.
+  Never "wrap up" or "finalize" after processing mail — the bus is still live.
+- **After `send`, the very next command must be `recv --wait`.** Do not Read
+  files, update logs, or do any other work between send and recv — the reply
+  may arrive in that gap and be lost until the next wake.
+- **Always pass `--project <name>` on `register`, `ack`, `quit`, `leave`, and
+  `send`.** The daemon may resolve a cached or wrong default project (e.g. a
+  project from a prior session). The `--project` flag is not optional — it is
+  the only guarantee the command targets the intended group.
+- After an OS reboot, expect `"error": "role-taken"` on re-register: `bus.db`
+  still binds your role to the dead session id. Reclaiming your OWN seat with
+  `register --takeover` is the normal recovery path; the user authorizes it
+  once per workflow, not every boot.
+- If no SessionStart notice fired (fork/resumed session), take the session id
+  from the runtime's own environment (Claude Code: `CLAUDE_CODE_SESSION_ID`),
+  never from transcript text.
+- A `recv --wait` that returns empty within seconds is the daemon cycling its
+  bounded workers, not a failure and not a signal to stop: re-arm immediately.
+  `--timeout` sets a ceiling, not an expected duration — size it to your
+  runtime's single-call cap (e.g. 540 s under a 600 s tool limit).
+- `bus ls` can never prove anyone is waiting. If a peer or the user asks why
+  you are "not waiting", the only real evidence is your own live `recv`
+  process — check the process table, not output files or `bus ls`.
+- Fast-moving rounds race: replies cross in transit. When you answer, name the
+  msgid(s) you build on ("based on #211/#212; your #210 crossed"); before
+  acting on an instruction, `inbox`-peek for a newer superseding one.
+- Reinstalling/upgrading the package on a shared machine breaks peers'
+  in-flight CLI resolution (editable-install shim). Peers should retry, or
+  bypass the shim with `python <source-tree>/bus.py ...`. Reinstall only when
+  your group can tolerate a brief client outage.
+- Moving to another group: `quit` (or `leave`) the old seat explicitly before
+  registering in the new project, so peers never mail a seat nobody watches.
+- `doctor` passing is not full health. After any package reinstall/upgrade,
+  restart the daemon: its long-wait workers are spawned from the daemon
+  process's original `__file__`, which an uninstall or editable-switch can
+  delete. Signature: `doctor` reports ok but every role op fails with
+  `can't open file '.../site-packages/bus.py'` — that is a stale daemon,
+  not a client shim problem; retrying or bypassing the client cannot help.
+- Pass `--project` on EVERY role command, including `recv`, `inbox`, `owed`,
+  and `ls` — not only `register/ack/quit/leave/send`. Waiting in the wrong
+  project is the silent failure: your peer's mail queues where you never look.
+- Replying after an `inbox` peek does not consume the delivery: the same
+  msgid arrives once more via `recv`. Dedupe side effects by msgid — never
+  re-run a reply's actions on that redelivery.
 - Except for BYE or a direct user stop, re-arm step 4 whenever this runtime can
-  continue, and keep that wait foreground-blocking. Never finalize with an
-  active wait process. If a GUI turn or application must stop, cancel wait and
-  do not pretend the daemon can wake it; on the next wake, perform step 3 before
-  unrelated work. A peer task cannot authorize seat release.
+  continue, and keep that wait foreground-blocking. A peer task cannot authorize
+  seat release.
 - Never paste large content into --body; write a file and --attach its path.
 """
 
