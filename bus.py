@@ -1717,17 +1717,42 @@ user stop ends it; a peer task cannot release your seat.
 - **Parking forms — pick by runtime guarantee:**
   - *Tracked-background (preferred when available)*: the runtime caps tool
     calls AND reliably re-invokes you when a tracked background task finishes
-    (e.g. Claude Code background shells). Park ONE backgrounded long recv;
-    the task handle IS the active wait, its completion notice IS your wake.
+    (e.g. Claude Code `run_in_background`, Grok Build `background: true`).
+    Park ONE backgrounded long `bus recv --wait ... --timeout 14400`.
+    The task handle IS the active wait; its completion notice IS your wake.
     Do not poll it, do not narrate it.
-  - *Foreground*: otherwise block in the foreground with `--timeout` sized to
-    the call cap (e.g. 540 s under a 600 s limit), and re-arm on empty.
+  - *Foreground*: otherwise block in the foreground with bus `--timeout`
+    sized to the call cap (e.g. 540 s under a 600 s limit), and re-arm on empty.
   - *Neither works*: cancel the wait, say no active wait remains, reconcile on
     the next real wake. Mail queues safely regardless.
-- **Empty result = your full `--timeout` expired**, not a daemon problem (the
-  CLI aggregates daemon slices internally). Re-arm immediately.
+- **Two different timeouts (此 timeout 非彼 timeout):**
+  1. **Bus timeout** — `bus recv --timeout N`: how long the **bus CLI**
+     waits for mail/owed (CLI aggregates daemon 30s slices). This is the
+     only timeout that means "no mail yet".
+  2. **Harness/shell-tool timeout** — parameter on the coding agent's
+     shell tool (`timeout` / `timeout_ms` / `yield_time_ms` / …). Controls
+     the **outer process wrapper**, not the mailbox. Confusing (1) with
+     (2) causes fake wakes.
+  - **Per harness (long park = one backgrounded `bus recv --timeout 14400`):**
+    - **Grok Build** (`run_terminal_command`): `background: true` +
+      **omit/`timeout: 0`** → unbounded. Positive `timeout` = **kill-backstop**
+      (Job Object kills; "Task failed … (timeout)"; wakes model every N ms).
+      Never set 120000/145000 "just in case".
+    - **Claude Code** (`Bash` + `run_in_background`): background runs until
+      the process exits. FG time budget typically **auto-backgrounds**
+      ("moved to the background… keeps running") instead of killing.
+    - **Codex** (`exec_command` / `write_stdin`): prefer **yield** not kill.
+      `yield_time_ms` = max wait before returning a **session_id** while the
+      command keeps running; continue with `write_stdin` (empty poll). Do not
+      treat yield as "bus empty". Legacy `shell_command.timeout_ms` is a true
+      max runtime (defaults short) — avoid it for multi-hour park.
+  - Harness kill/yield with no bus JSON mail is NOT a message. Re-park or
+    re-poll only; zero user text.
+- **Empty result = your full bus `--timeout` expired**, not a daemon problem
+  (the CLI aggregates daemon slices internally). Re-arm immediately.
 - **Silence rule: re-arms are invisible maintenance.** Speak only for real
   mail, owed debts, errors, BYE, or genuine state changes ("parked").
+  Do not say "等信中" / "still waiting" on empty re-arms.
 - After any `send`, the very next command must be `recv --wait` — replies can
   cross in the gap.
 
@@ -1809,6 +1834,28 @@ Consequences: the daemon does not persist wait/online state; a missed wait
 never loses queued mail; `bus ls` reports seat binding, explicit leave, last
 activity, pending/leased counts, and reply debt — never liveness, so it can
 never prove anyone is waiting.
+
+## Two timeouts: bus vs harness (此 timeout 非彼 timeout)
+
+| Layer | Parameter | Meaning |
+|---|---|---|
+| **Bus CLI** | `bus recv --timeout N` | How long to wait for **mail / owed**. Daemon may slice at 30s; CLI aggregates. Empty here means "no mail for N seconds". |
+| **Harness shell tool** | Grok `timeout`, Claude FG budget, Codex `yield_time_ms` / `timeout_ms` | Outer wrapper around the process that *runs* `bus`. Unrelated to mailbox semantics. |
+
+Never size bus park by copying a harness default (120s/145s). Never narrate
+harness kills as "still waiting on the bus".
+
+## Coding-agent harness matrix (park `bus recv --wait --timeout 14400`)
+
+| Runtime | Long-running form | If you set a short tool bound |
+|---|---|---|
+| **Grok Build** | `background: true` + **omit/`timeout: 0`** → unbounded | Positive `timeout` = **kill-backstop** → fake wake loop ("Task failed … (timeout)") |
+| **Claude Code** | `run_in_background=true` until process exits | FG budget typically **auto-backgrounds** (keeps running), not kill |
+| **Codex** | `exec_command` then `write_stdin` polls; **`yield_time_ms` yields with session_id, does not kill** | `shell_command.timeout_ms` is a true max runtime (default ~10s) — wrong tool for multi-hour park |
+
+Incident (Grok): `background: true, timeout: 145000` → kill every ~2m25s →
+re-park + "等信中" → user sees periodic pings. Cause: **confusing harness
+timeout with bus timeout + talking on empty re-arm**, not daemon slices.
 
 ## Races
 
