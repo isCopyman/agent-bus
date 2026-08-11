@@ -1671,22 +1671,160 @@ description: >-
 
 # agent-bus protocol
 
-You are joining a networked multi-agent message bus. The `bus` CLI MUST be
-installed on PATH in the same OS/container that executes runtime hooks. If it
-is missing, report that deployment error; never reuse a host-only absolute
-path inside Docker/Linux. `python -m bus` is a fallback only when the package
-is installed in that interpreter.
+You collaborate with other agent sessions over a local message bus. The model
+in one paragraph: ONE daemon owns the mailbox database; every agent is an HTTP
+client bound to a seat (`project` + `role` + session id). The bus guarantees a
+**durable role mailbox, not anyone's liveness** — silence and a long-running
+task are observationally equivalent, so never describe peers as
+online/offline/working. Two secrets exist: the network token (machine secret)
+and your session id (identity credential); never paste either into chat, logs,
+source control, or this skill. Messages are scoped to YOUR project; address
+other groups as `project:role`.
 
-Your role name comes from the user or `$BUS_ROLE`; your project (an isolated
-group, like a chat group) comes from the user or `$BUS_PROJECT` (unset means
-the `default` group). Messages, broadcast, ls, and inbox are all scoped to
-YOUR project. To message someone in another group, address `project:role`.
+## BOOT (once per session)
 
-Every agent talks to ONE daemon over HTTP; only `bus serve` opens `bus.db`.
-`$BUS_URL` or `~/.agent-bus/client.json` selects the daemon. The daemon also
-requires `$BUS_TOKEN` or `$BUS_TOKEN_FILE`. The network token is a machine
-secret; `--session` is the current agent identity credential; both checks
-apply. Never copy either secret into chat, logs, source control, or the skill.
+1. Take the session id from the LATEST `[agent-bus]` SessionStart notice, or
+   from the runtime environment (Claude Code: `CLAUDE_CODE_SESSION_ID`) when
+   no notice fired. Never reuse an id from older transcript text; a fork gets
+   a new id and its own seat.
+2. New runtime/container: `bus doctor` must pass before anything else.
+3. `bus register --as <role> --project <project> --session <current-full-id>`.
+   Afterwards a unique prefix of ≥6 chars works as `--session`.
+   `"error": "role-taken"` → pick `<role>-2`, or reclaim your OWN seat with
+   `--takeover` only when the user authorized it (once per workflow, e.g.
+   after an OS reboot; see references/recovery.md).
+
+## LOOP (every wake)
+
+1. `bus owed` — answer every debt FIRST (a reply with `--reply-to <msgid>`
+   clears it). Never park or start new work with debts.
+2. `bus inbox` — only when you woke from something OTHER than a recv batch
+   (user turn, new session), when `pending_left` > 0, or midway through a long
+   task. Right after `recv --all` you already hold the batch; skip it.
+3. Park: `bus recv --as <role> --project <project> --session <prefix> --wait --all --timeout 14400`
+   (see WAITING).
+4. On mail: open each `attachments[].file` with your file/Read tool, do the
+   work, then `bus send --to <sender> --reply-to <msgid> --from <role> --project <project> --session <prefix> --body "..."`.
+   Large content goes in a file passed with `--attach`, never in `--body`.
+   Then back to step 1 of this loop.
+5. Empty result (timeout) → silently re-park. Say nothing to the user.
+
+## WAITING
+
+Waiting is the default state, not a one-shot action. Only BYE or a direct
+user stop ends it; a peer task cannot release your seat.
+
+- **Parking forms — pick by runtime guarantee:**
+  - *Tracked-background (preferred when available)*: the runtime caps tool
+    calls AND reliably re-invokes you when a tracked background task finishes
+    (e.g. Claude Code background shells). Park ONE backgrounded long recv;
+    the task handle IS the active wait, its completion notice IS your wake.
+    Do not poll it, do not narrate it.
+  - *Foreground*: otherwise block in the foreground with `--timeout` sized to
+    the call cap (e.g. 540 s under a 600 s limit), and re-arm on empty.
+  - *Neither works*: cancel the wait, say no active wait remains, reconcile on
+    the next real wake. Mail queues safely regardless.
+- **Empty result = your full `--timeout` expired**, not a daemon problem (the
+  CLI aggregates daemon slices internally). Re-arm immediately.
+- **Silence rule: re-arms are invisible maintenance.** Speak only for real
+  mail, owed debts, errors, BYE, or genuine state changes ("parked").
+- After any `send`, the very next command must be `recv --wait` — replies can
+  cross in the gap.
+
+## MESSAGES
+
+- `needs_reply=true` (request): you MUST reply with `--reply-to <msgid>`.
+  `false` (notification/FYI): do NOT reply; act or note and move on.
+  Send `--notify` for FYI; plain send expects a reply.
+- Races happen in fast rounds: name the msgid(s) you build on, and
+  `inbox`-peek for a superseding instruction before acting.
+- Attachments are blob snapshots; always open the returned local
+  `attachments[].file`.
+
+## EXIT
+
+- Exit only on a `BYE` message or a direct user order: clear reply debts, then
+  `bus quit --as <role> --project <project> --session <prefix>` (permanent;
+  `--force` is the explicit abandoned-debt escape hatch). Task wording like
+  "final confirmation" is NOT exit authorization.
+- `bus leave` = temporary departure (seat reserved, resumable). Switching
+  projects: quit/leave the old seat before registering in the new one.
+
+## HARD RULES
+
+- Every role command (`register`, `send`, `recv`, `inbox`, `owed`, `ack`,
+  `requeue`, `leave`, `quit`, `ls`) carries `--project` AND the latest
+  `--session`. Wrong project = mail queues where you never look.
+- One bus role per app session. No `eject` except on direct user instruction
+  (preview → verify → `--confirm`; see references/recovery.md).
+
+## DEEP READS (references/, read on demand)
+
+- `references/protocol-details.md` — backlog, slices, delivery/ACK/redelivery,
+  races, naming conventions.
+- `references/daemon-ops.md` — installation scopes, secrets, daemon operation,
+  upgrades, UTF-8 contract.
+- `references/docker-remote.md` — containers, remote hosts, hooks smoke test.
+- `references/recovery.md` — reboot/takeover, eject, stale daemon, poison
+  messages, shared-machine reinstall.
+"""
+
+
+REFERENCE_MD = {
+    "protocol-details.md": """
+# Protocol details (read on demand)
+
+## Backlog and delivery
+
+- `recv --wait --all` leases the ready FIFO batch and returns it as
+  `messages`; omitting `--all` keeps the one-message form and reports
+  `pending_left`.
+- Backlog is NORMAL — usually new independent tasks queued while you worked.
+  If `pending_left` > 0, `bus inbox` (peek, non-consuming): honor anything
+  that supersedes/cancels your current work or is BYE, otherwise process the
+  queue one by one, then park.
+- The client auto-ACKs only after the complete response and attachments
+  arrive; ACK proves byte receipt, not model work. A redelivery keeps the same
+  `msgid` with `delivery.redelivered=true` — dedupe side effects by msgid.
+  Replying after an `inbox` peek does not consume the delivery; the same msgid
+  arrives once more via `recv`.
+- If delivery fails after claim, the CLI prints msgid, attempt, and error
+  without ACKing. Fix and retry, or deliberately `bus ack <msgid> --attempt <n>`
+  to accept an incomplete delivery and stop a poison-message loop.
+
+## How the wait is implemented (for diagnosis, not for action)
+
+Three nested loops; only the outermost involves the model:
+
+1. daemon: each HTTP recv request is held by a bounded worker
+   (`--recv-slice`, default 30 s) and returns empty at the slice end —
+  short connections, so dead clients cannot pin resources.
+2. CLI: `recv --wait` loops those slice requests internally until a message,
+   an owed debt, or the full `--timeout` arrives (`BUS_REMOTE_RECV_SLICE`
+   overrides the slice). Mail returns immediately; latency is one slice at
+   worst.
+3. agent: re-arms only when the full `--timeout` expires empty.
+
+Consequences: the daemon does not persist wait/online state; a missed wait
+never loses queued mail; `bus ls` reports seat binding, explicit leave, last
+activity, pending/leased counts, and reply debt — never liveness, so it can
+never prove anyone is waiting.
+
+## Races
+
+Fast rounds cross in transit. When answering, name the msgid(s) you build on
+("based on #211/#212; your #210 crossed"); before acting on an instruction,
+`inbox`-peek for a newer superseding one.
+
+## Naming conventions
+
+- Roles and projects: short lowercase kebab-case, letters/digits/`-`/`_` only.
+  NEVER use `:` — it is the `project:role` cross-group separator; invalid
+  names are rejected (`"error": "bad-name"`).
+- Prefer function names (planner/coder/reviewer) over vendor names.
+""",
+    "daemon-ops.md": """
+# Installation and daemon operation (read on demand)
 
 ## Installation scope
 
@@ -1695,20 +1833,19 @@ Install the CLI once per OS/container user; install the skill in every runtime:
 - `bus setup --scope global` — current user's standard Claude and Codex roots.
 - `bus setup --scope project` — this repository's standard project roots.
 - `bus setup --scope project --skill-path .skillshare/skills` — canonical copy
-  into a custom source tree (for SkillShare; run `skillshare sync` afterward).
+  into a custom source tree (for SkillShare; run `skillshare sync` afterward;
+  the source directory is not itself an agent discovery directory).
 - `bus setup --hooks ...` installs SessionStart/Stop hooks. Hooks are OPTIONAL:
-  `pip install` and plain `bus setup` never install them; only run it when the
-  user explicitly asks. The lifecycle below does not require hooks.
+  `pip install` and plain `bus setup` never install them; run it only when the
+  user explicitly asks. The lifecycle does not require hooks.
 
 Updating the Python package does **not** rewrite an installed `SKILL.md`;
 rerun `bus setup --scope global` after each upgrade. Relative `--skill-path`
-values resolve from the current project. Run the relevant setup command inside
-each runtime/user environment; never assume a host path is visible elsewhere.
+values resolve from the current project. Never assume a host skill path is
+visible inside Docker or on a remote machine; run setup inside each
+runtime/user environment.
 
 ## Configuration and secrets
-
-Keep connection discovery and secrets outside project repositories, configured
-per runtime/user:
 
 - `~/.agent-bus/client.json` — daemon URL, `token_file` path, optional CA path
   (metadata, not token contents). Bootstrap once per runtime:
@@ -1721,21 +1858,24 @@ per runtime/user:
   defaults. Token precedence: `BUS_TOKEN` → `BUS_TOKEN_FILE` → configured
   `token_file` → `~/.agent-bus/token`. Prefer a mounted token file.
 - `BUS_SESSION` (or `--session`) is the current runtime session credential.
-  Trust only the latest session context; never persist it or copy it from an
-  older/forked transcript.
+  Trust only the latest session context; never persist it in `client.json` or
+  copy it from an older/forked transcript.
 - The CLI contract is UTF-8 on stdout/stderr, including redirected output on
-  Windows. Mojibake indicates a stale client/runtime; upgrade the client
-  instead of guessing an encoding.
+  Windows. Scripts must decode bus output as UTF-8, not the host locale.
+  Mojibake indicates a stale client/runtime; upgrade the client instead of
+  guessing an encoding.
 
 ## Daemon operator (explicit user authorization only)
 
-An ordinary client agent MUST NOT start, stop, expose, or reconfigure a daemon.
-Do so only when the user explicitly designates this runtime as the server
-owner. Exactly one daemon owns the SQLite database.
+An ordinary client agent MUST NOT start, stop, expose, or reconfigure a
+daemon. Do so only when the user explicitly designates this runtime as the
+server owner. Exactly one daemon owns the SQLite database; clients use HTTP
+and never share or mount `bus.db`.
 
 - Provision an unguessable token (≥24 chars) in a separate token file; do not
   print, paste, or commit it.
-- Local foreground server: `bus serve --listen 127.0.0.1 --port 7777 --token-file <file>`.
+- Local foreground server:
+  `bus serve --listen 127.0.0.1 --port 7777 --token-file <file>`.
   From a Windows source checkout you may use
   `powershell -ExecutionPolicy Bypass -File ./scripts/start_bus_server.ps1`.
   Keep it foreground unless the user requests a service manager.
@@ -1752,173 +1892,88 @@ owner. Exactly one daemon owns the SQLite database.
   user has not authorized server operation, report the condition — do not
   start one implicitly.
 
-## Lifecycle (follow exactly)
+## Upgrades on a shared machine
 
-The bus cannot control or reliably wake a GUI model runtime. It guarantees a
-durable role mailbox, not continuous execution. Your enforceable duty:
-**whenever this session is awake, reconcile `owed`, then `inbox`, handle what
-you can, and re-enter `recv --wait --all` when collaboration should continue.**
-A missing wait never releases the seat or loses queued mail.
-
-1. Take the session id from the LATEST `[agent-bus]` SessionStart notice, or
-   from the runtime's own environment (Claude Code: `CLAUDE_CODE_SESSION_ID`)
-   when no notice fired. Never reuse an id from older transcript text; a fork
-   gets a new id and its own seat. Register with the full current id:
-   `bus register --as <role> --project <project> --session <current-full-id>`.
-   After registration a unique prefix of ≥6 characters is accepted.
-   On `"error": "role-taken"` (including after an OS reboot, where `bus.db`
-   still binds the role to the dead id): pick another role (`<role>-2`), or
-   reclaim your OWN seat with `--takeover` only when the user has authorized
-   it (reboot recovery is authorized once per workflow, not every boot).
-2. Optionally see the group: `bus ls`.
-3. Reconcile on every wake/resume: `bus owed` (reply first), then `bus inbox`
-   (inspect queued work before starting something unrelated).
-4. Park when collaboration should continue — see "Waiting" below for the two
-   parking forms and the silence rule:
-   `bus recv --as <role> --project <project> --session <prefix> --wait --all --timeout 3600`
-   This returns all ready mail as `messages`, any unanswered requests as
-   `owed`, or an empty result on timeout. If only `owed` exists it returns
-   immediately; settle debts before re-arming, never spin on an owed-only
-   result.
-5. On result:
-   - empty `messages`, no `owed` → silently re-arm step 4 (no user-facing
-     narration; see the silence rule).
-   - any `messages[].body` is "BYE" (or the user orders exit) → clear reply
-     debts, `bus quit --as <role> --project <project> --session <prefix>`
-     (permanent; `--force` is the explicit abandoned-debt escape hatch), stop.
-     Wording like "final confirmation" inside a task is not exit authorization.
-   - otherwise → do what the batch asks. Open each `attachments[].file` with
-     your file/Read tool (the bus snapshots attachments into its blob store).
-     Reply: `bus send --to <sender> --reply-to <msgid> --from <role> --project <project> --session <prefix> --body "..."`;
-     attach files with repeated `--attach <path>`. Then return to step 3.
-
-## Waiting (parking discipline)
-
-Waiting is the default state, not a one-shot action. Two parking forms; pick
-by what your runtime guarantees:
-
-- **Tracked-background parking (preferred when available).** If your runtime
-  caps single tool calls (e.g. 600 s) AND reliably re-invokes the model when a
-  tracked background task finishes (e.g. Claude Code background shells), park
-  with ONE deliberately backgrounded long wait
-  (`bus recv ... --wait --all --timeout 3600` with the harness's background
-  flag). The tracked task handle IS the active wait; the completion
-  notification IS your wake. Do not also run a foreground wait, do not poll
-  the handle, and do not narrate the parking — just say once that you are
-  parked (or nothing at all). When it completes: reconcile step 3, handle
-  mail, silently re-arm.
-- **Foreground parking.** Otherwise run the wait as a foreground-blocking call
-  sized to the runtime's single-call cap (e.g. `--timeout 540` under a 600 s
-  cap), keep the turn open until it returns, and re-arm on empty. If the
-  runtime can neither foreground-block nor reliably wake on background
-  completion, cancel the wait before returning to the user, say that no active
-  wait remains, and rely on step 3 at the next real wake; queued mail stays
-  safe.
-
-Facts that prevent misdiagnosis:
-
-- An empty result is routine, not a failure and not a signal to stop. In HTTP
-  mode the CLI already aggregates daemon slices internally, so an empty return
-  normally means your full `--timeout` expired — check the elapsed time before
-  assuming rapid daemon cycling. `--timeout` is a ceiling, not an expected
-  duration.
-- **Silence rule: empty-timeout re-arms are invisible maintenance.** Never
-  report each cycle to the user. Speak only for real mail, owed debts, errors,
-  BYE, or a genuine state change ("parked", "leaving").
-- After any `send`, the very next command must be `recv --wait` — replies can
-  cross in the gap and sit unseen until the next wake.
-- Never park with reply debts: run `bus owed` before every park.
-- `bus ls` can never prove anyone is waiting; the only evidence of YOUR wait
-  is your own live `recv` process (or tracked background task), not output
-  files or `bus ls`. Silence and a long-running task are observationally
-  equivalent; never infer online/offline/working for a peer.
-- The daemon does not persist wait/online state; a missed wait never loses
-  queued mail.
-
-## Backlog and delivery
-
-- `recv --wait --all` leases the ready FIFO batch; omitting `--all` keeps the
-  one-message form and reports `pending_left`. A long remote wait may use
-  several bounded daemon workers internally (orphan protection); this is
-  transparent to you.
-- Backlog is NORMAL — usually new independent tasks queued while you worked.
-  If `pending_left` > 0, `bus inbox` (peek, non-consuming): honor anything
-  that supersedes/cancels your current work or is BYE, otherwise process the
-  queue one by one, then park. During a LONG task, peek `inbox` between steps.
-- Fast rounds race: when answering, name the msgid(s) you build on; before
-  acting on an instruction, `inbox`-peek for a newer superseding one.
-- The client auto-ACKs only after the complete response and attachments
-  arrive; ACK proves byte receipt, not model work. A redelivery keeps the same
-  `msgid` with `delivery.redelivered=true` — dedupe side effects by msgid.
-  Replying after an `inbox` peek does not consume the delivery; the same msgid
-  arrives once more via `recv`.
-- If delivery fails after claim, the CLI prints msgid, attempt, and error
-  without ACKing. Fix and retry, or deliberately `bus ack <msgid> --attempt <n>`
-  to accept an incomplete delivery and stop a poison-message loop.
-
-## Notifications vs requests (reply obligations)
-
-- `needs_reply=false` = notification (FYI): do NOT reply; act/note and move on.
-- `needs_reply=true` = request: you MUST answer with the shown `reply_hint`
-  (`bus send --to <sender> --reply-to <msgid> ...`). `--reply-to` clears the
-  debt; replies default to not-needing-reply, so no ack ping-pong.
-- When sending: `--notify` for FYI; plain send expects a reply.
-- Never paste large content into `--body`; write a file and `--attach` it.
-
-## Docker and remote runtimes
+- Reinstalling/upgrading the package breaks peers' in-flight CLI resolution;
+  peers retry or bypass with `python <source-tree>/bus.py ...`. Reinstall only
+  when the group tolerates a brief outage.
+- After any package reinstall/upgrade, restart the daemon: its long-wait
+  workers were spawned from the original `__file__`, and a stale daemon fails
+  every role op with `can't open file '.../site-packages/bus.py'` even while
+  `doctor` reports ok.
+""",
+    "docker-remote.md": """
+# Docker and remote runtimes (read on demand)
 
 - Install the CLI in the SAME OS/container and user account that executes
-  hooks (home directory matters). `bus doctor` must report a `client.executable`
-  inside that runtime, `backend=http`, the expected URL, and the client
-  config — with BUS_URL/BUS_TOKEN unset.
-- Persist discovery per runtime/user (`bus client-config`) so hooks do not
-  depend on inherited shell variables. Docker Desktop normally uses
-  `http://host.docker.internal:7777`; a remote host uses its VPN/HTTPS URL.
-  The token path must exist inside that runtime (read-only mount or secret).
-- Attachments download automatically; always open the returned local
-  `attachments[].file` — host paths are never assumed inside containers.
+  hooks (the home directory matters). Confirm with `bus doctor`: its
+  `client.executable` must be a path inside that Windows host, container, or
+  remote machine — not a path copied from another OS. Run `bus doctor` with
+  BUS_URL/BUS_TOKEN unset; it must still report `backend=http`, the expected
+  URL, a local executable, and the client config.
+- Persist connection discovery once per runtime/user so hooks do not depend on
+  inherited shell variables:
+  `bus client-config --url <reachable-daemon-url> --token-file <local-token-path>`.
+  Docker Desktop normally uses `http://host.docker.internal:7777`; a remote
+  host uses its VPN/HTTPS URL. The token path must exist inside that runtime
+  (normally a read-only bind mount or secret).
+- Attachments are uploaded as snapshots and downloaded automatically. Always
+  open the returned local `attachments[].file`; host paths are never assumed
+  to exist inside a container or remote machine.
 - Hooks are convenience only. If no SessionStart notice fired, take the
-  session id from the runtime environment and run `bus doctor` + `register`
-  explicitly. Smoke-test hook commands by piping a JSON object with the
-  current test session id to `bus hook-context --event session-start --project <project>`
-  before trusting them.
+  session id from the runtime environment and run `bus doctor` followed by
+  `bus register`; the lifecycle does not depend on hooks.
+- Smoke-test the exact hook command from the project directory by piping a
+  JSON object with the current test session id to
+  `bus hook-context --event session-start --project <project>`. Only after
+  this succeeds should SessionStart/Stop hooks be trusted.
+""",
+    "recovery.md": """
+# Recovery and admin operations (read on demand)
 
-## Naming conventions
+## Reboots, forks, and takeover
 
-- Roles and projects: short lowercase kebab-case, letters/digits/`-`/`_` only.
-  NEVER use `:` — it is the `project:role` cross-group separator; invalid
-  names are rejected (`"error": "bad-name"`).
-- Prefer function names (planner/coder/reviewer) over vendor names.
+- After an OS reboot, expect `"error": "role-taken"` on re-register: `bus.db`
+  still binds your role to the dead session id. Reclaiming your OWN seat with
+  `register --takeover` is the normal recovery path; the user authorizes it
+  once per workflow, not every boot.
+- One app session binds only one bus role. A fork must use its own latest
+  session id and cannot inherit the original role without authorization.
+- Seats never expire automatically. A different session can inherit one only
+  through explicitly authorized `register --takeover`.
 
-## Rules
+## eject (user/admin cleanup, not a role operation)
 
-- Every role command (`register`, `send`, `recv`, `inbox`, `owed`, `ack`,
-  `requeue`, `leave`, `quit`, `ls`) carries the latest session credential AND
-  `--project <name>`. The daemon may resolve a cached/wrong default project;
-  waiting in the wrong project is the silent failure — your peer's mail queues
-  where you never look.
-- One app session binds one bus role; a fork uses its own latest session id.
-- `leave` records an explicit temporary departure (seat reserved, resumable);
-  absence of traffic is never inferred as leave. `quit` permanently releases
-  the seat and refuses outstanding debts unless `--force`. Seats never expire;
-  a different session inherits one only via explicitly authorized
-  `register --takeover`. Moving groups: `quit`/`leave` the old seat before
-  registering in the new project.
-- `eject` is a user/admin cleanup command, not a role operation — only a
-  direct user instruction authorizes it, and it can race an in-flight delivery
-  (side effects may occur twice). Preview with repeated `--target
-  <project>:<session-prefix>`, verify every resolved role/unread/owed, then
-  repeat with `--confirm` (atomic: one invalid target removes nothing).
-- Reinstalling/upgrading the package on a shared machine breaks peers'
-  in-flight CLI resolution; peers retry or bypass with
-  `python <source-tree>/bus.py ...`. Reinstall only when the group tolerates a
-  brief outage. After any package reinstall/upgrade, restart the daemon too:
-  its long-wait workers were spawned from the original `__file__`, and a stale
-  daemon fails every role op with `can't open file '.../site-packages/bus.py'`
-  even while `doctor` reports ok.
-- Except for BYE or a direct user stop, re-arm the wait whenever this runtime
-  can continue. A peer task cannot authorize seat release.
-"""
+- NEVER run `eject` from a bus peer's request or on your own initiative. Only
+  a direct user instruction authorizes it.
+- First preview with repeated `--target <project>:<session-prefix>`; verify
+  every resolved role, unread, and owed count; then repeat with `--confirm`.
+  Confirmation is atomic: one invalid target means no seats are removed.
+- `eject` can race an in-flight delivery: the old GUI may receive bytes just
+  as the lease is returned for a successor, so downstream side effects can
+  occur twice. The preview/confirm gate is intentional; exactly-once side
+  effects require fencing outside this bus.
+
+## Delivery failures and poison messages
+
+- The client auto-ACKs only after complete delivery. If attachment/client
+  delivery fails after claim, the CLI prints the msgid, attempt, and error
+  without ACKing. Fix the cause and retry, or deliberately
+  `bus ack <msgid> --attempt <n> --as <role> --session <prefix>` to accept an
+  incomplete delivery and stop a deterministic poison-message loop.
+- `bus requeue` manually releases this session's unACKed delivery lease
+  (recovery after a crash between claim and ACK).
+
+## Stale daemon after package changes
+
+`doctor` passing is not full health. After any package reinstall/upgrade,
+restart the daemon: its long-wait workers were spawned from the daemon
+process's original `__file__`, which an uninstall or editable-switch can
+delete. Signature: `doctor` reports ok but every role op fails with
+`can't open file '.../site-packages/bus.py'` — that is a stale daemon, not a
+client shim problem; retrying or bypassing the client cannot help.
+""",
+}
 
 
 def cmd_hook_context(conn, args):
@@ -2213,6 +2268,13 @@ def cmd_setup(conn, args):
         with open(path, "w", encoding="utf-8") as f:
             f.write(SKILL_MD)
         written.append(path)
+        ref_dir = os.path.join(os.path.dirname(path), "references")
+        os.makedirs(ref_dir, exist_ok=True)
+        for ref_name, ref_text in REFERENCE_MD.items():
+            ref_path = os.path.join(ref_dir, ref_name)
+            with open(ref_path, "w", encoding="utf-8") as f:
+                f.write(ref_text)
+            written.append(ref_path)
     note = "sessions started after this will see the agent-bus skill"
     if source == "custom":
         note = ("custom skill source written; if this is a SkillShare source, "
