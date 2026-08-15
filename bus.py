@@ -1733,7 +1733,7 @@ user stop ends it; a peer task cannot release your seat.
      shell tool (`timeout` / `timeout_ms` / `yield_time_ms` / …). Controls
      the **outer process wrapper**, not the mailbox. Confusing (1) with
      (2) causes fake wakes.
-  - **Per harness (long park = one backgrounded `bus recv --timeout 14400`):**
+  - **Per harness (long park = one `bus recv --timeout 14400`):**
     - **Grok Build** (`run_terminal_command`): `background: true` +
       **omit/`timeout: 0`** → unbounded. Positive `timeout` = **kill-backstop**
       (Job Object kills; "Task failed … (timeout)"; wakes model every N ms).
@@ -1741,15 +1741,15 @@ user stop ends it; a peer task cannot release your seat.
     - **Claude Code** (`Bash` + `run_in_background`): background runs until
       the process exits. FG time budget typically **auto-backgrounds**
       ("moved to the background… keeps running") instead of killing.
-    - **Codex** (`exec_command` / `write_stdin`): prefer **yield** not kill.
-      `yield_time_ms` = max wait before returning a **session_id** while the
-      command keeps running; continue with `write_stdin` (empty poll). Do not
-      treat yield as "bus empty". Legacy `shell_command.timeout_ms` is a true
-      max runtime (defaults short) — avoid it for multi-hour park.
-  - Harness kill/yield with no bus JSON mail is NOT a message. Re-park or
-    re-poll only; zero user text.
-- **Empty result = your full bus `--timeout` expired**, not a daemon problem
-  (the CLI aggregates daemon slices internally). Re-arm immediately.
+    - **Codex** (`functions.exec`): ONE long foreground call directly awaits
+      nested `shell_command` running `bus recv --wait --all --timeout 14400`;
+      Bus timeout < shell hard timeout < outer Exec yield (14400/14430/14460 s).
+      Mail returns immediately; only Bus timeout is no-mail (silently re-park),
+      while shell timeout/Exec yield first is not. Never short-cycle
+      `functions.wait`/poll: repeated model sampling pollutes tokens/context.
+      Background cannot natively wake a new Codex turn: keep this turn in
+      foreground recv; legacy `exec_command`/`write_stdin` is not preferred.
+- **Empty result** means the full Bus timeout expired; silently re-arm.
 - **Silence rule: re-arms are invisible maintenance.** Speak only for real
   mail, owed debts, errors, BYE, or genuine state changes ("parked").
   Do not say "等信中" / "still waiting" on empty re-arms.
