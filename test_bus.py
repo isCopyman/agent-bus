@@ -291,6 +291,22 @@ def test_legacy_compatibility(tmp):
           takeover["contact"] == "u1"
           and run(takeover_db, "whoami", "--session", "oldold", expect=2)["error"]
           == "session-released")
+    dup_member_db = fresh(tmp, "legacy-dup-member")
+    run(dup_member_db, "whoami", "--session", "host-full-session-0001", "--name", "host")
+    run(dup_member_db, "whoami", "--session", "peer-one-full-session", "--name", "peer")
+    run(dup_member_db, "whoami", "--session", "peer-two-full-session", "--name", "peer")
+    dup_create = run(dup_member_db, "room", "create", "ops", "--members", "peer",
+                     "--session", "host-full", expect=2)
+    check("creating a room with a duplicated member name reports candidates",
+          dup_create["error"] == "room-create-failed"
+          and "ambiguous" in dup_create.get("detail", ""))
+    dup_add = run(dup_member_db, "room", "create", "ops2", "--session", "host-full")
+    dup_add_result = run(dup_member_db, "room", "add", "ops2", "peer",
+                         "--session", "host-full", expect=2)
+    check("adding a duplicated member name to a room reports candidates",
+          dup_add_result["error"] == "ambiguous-contact"
+          and len(dup_add_result["candidates"]) == 2)
+
     namespace_db = fresh(tmp, "legacy-namespaces")
     first_role = run(namespace_db, "register", "--as", "worker", "--project", "one",
                      "--session", "worker-one-session")
