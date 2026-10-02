@@ -173,6 +173,14 @@ def test_legacy_compatibility(tmp):
           takeover["contact"] == "u1"
           and run(takeover_db, "whoami", "--session", "oldold", expect=2)["error"]
           == "session-released")
+    namespace_db = fresh(tmp, "legacy-namespaces")
+    first_role = run(namespace_db, "register", "--as", "worker", "--project", "one",
+                     "--session", "worker-one-session")
+    second_role = run(namespace_db, "register", "--as", "worker", "--project", "two",
+                      "--session", "worker-two-session")
+    check("legacy roles remain scoped independently per project",
+          first_role["role"] == second_role["role"] == "worker"
+          and first_role["contact"] != second_role["contact"])
 
 
 def test_delivery_and_debts(tmp):
@@ -258,7 +266,7 @@ def test_room_resolution_and_follow_edges(tmp):
     enroll(db, "aaaaaa-a", "alice")
     enroll(db, "bbbbbb-b", "bob")
     enroll(db, "cccccc-c", "carol")
-    enroll(db, "dddddd-d", "outsider")
+    enroll(db, "dddddd-d", "userOutside")
     run(db, "room", "create", "team", "--session", "aaaaaa", "--members", "u3")
     drain_and_ack(db, "cccccc")
     run(db, "room", "alias", "team", "bob", "--session", "aaaaaa")
@@ -267,6 +275,12 @@ def test_room_resolution_and_follow_edges(tmp):
           conflict["error"] == "room-update-failed")
     run(db, "room", "alias", "team", "lead", "--session", "aaaaaa")
     run(db, "room", "add", "team", "u2", "--session", "aaaaaa")
+    drain_and_ack(db, "bbbbbb")
+    run(db, "room", "alias", "team", "userOutside", "--session", "bbbbbb")
+    alias_post = run(db, "post", "--room", "team", "--session", "aaaaaa",
+                     "--body", "alias wins", "--mention", "userOutside")
+    check("u-prefixed alias resolves inside room before global display name",
+          alias_post["mentions"] == ["u2"])
     drain_and_ack(db, "bbbbbb")
 
     textual = run(db, "post", "--room", "team", "--session", "aaaaaa",
@@ -331,6 +345,36 @@ def test_claim_retire_and_eject(tmp):
     check("eject defaults to non-mutating preview", preview["action"] == "preview")
     confirmed = run(db, "eject", "--target", "cccccc", "--confirm")
     check("confirmed eject releases selected binding", confirmed["count"] == 1)
+
+
+def test_claim_fences_inflight_wait(tmp):
+    db = fresh(tmp, "claim-fence")
+    target = enroll(db, "oldold-alice-session", "alice")
+    enroll(db, "bbbbbb-bob-session", "bob")
+    env = clean_env()
+    env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": db})
+    waiter = subprocess.Popen(
+        [sys.executable, BUS, "recv", "--session", "oldold-alice-session", "--wait",
+         "--all", "--timeout", "5", "--poll", "20"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8")
+    try:
+        time.sleep(0.25)
+        run(db, "claim", target["contact"], "--session", "newnew-alice-session",
+            "--user-approved")
+        sent = run(db, "send", "--session", "bbbbbb-bob-session", "--to", target["contact"],
+                   "--body", "after claim", "--notify")
+        stdout, stderr = waiter.communicate(timeout=5)
+        old_result = json.loads(stdout)
+        pending = run(db, "inbox", "--session", "newnew-alice-session")["pending"]
+        check("claim fences an already-waiting old binding before delivery",
+              waiter.returncode == 2 and not stderr and old_result["error"] == "session-released"
+              and any(item["id"] == sent["sent"][0]["msgid"]
+                      and item["delivery"]["attempt"] == 0 for item in pending))
+    finally:
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait()
 
 
 def create_legacy_db(path):
@@ -518,6 +562,7 @@ def main():
             test_rooms_mentions_reads_and_follow,
             test_room_resolution_and_follow_edges,
             test_claim_retire_and_eject,
+            test_claim_fences_inflight_wait,
             test_legacy_import_and_schema_guards,
             test_hooks_setup_and_gc,
             test_remote_roundtrip,

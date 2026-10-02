@@ -81,6 +81,11 @@ preserves all pending and ACKed items. ACK proves that the client received the
 complete response bytes and required attachment snapshots. It does not prove
 that the model read, understood, or acted on them.
 
+A long-running recv retains its original binding ID and revalidates that exact
+binding inside the same write transaction that claims inbox items. If claim,
+retire, or eject releases it while waiting, the old recv exits with
+`session-released` and cannot claim later mail or expose owed bodies.
+
 `attempts > 1` makes at-least-once redelivery visible. Recipients must inspect
 the stable item ID before repeating non-idempotent side effects. A failed
 client-side delivery is not ACKed and becomes eligible again after its lease.

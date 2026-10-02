@@ -430,7 +430,12 @@ def cmd_register(conn, args):
     conn.execute("BEGIN IMMEDIATE")
     try:
         room = ensure_room(conn, args.project, actor["contact_id"])
-        occupied, _ = resolve_contact(conn, args.role, args.project)
+        _, alias_key = name_key(args.role)
+        occupied = conn.execute(
+            "SELECT c.* FROM room_members m JOIN contacts c ON c.id=m.contact_id "
+            "WHERE m.room_id=? AND m.left_at IS NULL AND m.alias_key=?",
+            (room["id"], alias_key),
+        ).fetchone()
         if occupied and occupied["id"] != actor["contact_id"]:
             conn.rollback()
             return {"ok": False, "error": "role-taken"}

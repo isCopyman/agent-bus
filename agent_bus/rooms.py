@@ -1,6 +1,7 @@
 """Shared room ledger, membership, mentions, asks, follows, and reads."""
 
 import json
+import re
 import sqlite3
 import time
 
@@ -48,7 +49,7 @@ def _require_member(conn, args, allow_archived=True):
 def _room_contact(conn, room, token):
     token = token.strip()
     direct, direct_error = resolve_contact(conn, token)
-    if direct and token.lower().startswith("u"):
+    if direct and re.fullmatch(r"u[1-9][0-9]*", token, re.IGNORECASE):
         member = membership(conn, room["id"], direct["id"])
         if member and member["left_at"] is None:
             return direct, None

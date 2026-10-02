@@ -205,27 +205,56 @@ def cmd_recv(conn, args):
     if legacy_error:
         conn.rollback()
         return legacy_error
+    binding_id = actor["binding_id"]
+    contact_id = actor["contact_id"]
+
+    def binding_is_active():
+        return conn.execute(
+            "SELECT 1 FROM contact_bindings b JOIN contacts c ON c.id=b.contact_id "
+            "WHERE b.id=? AND b.contact_id=? AND b.released_at IS NULL "
+            "AND c.retired_at IS NULL",
+            (binding_id, contact_id),
+        ).fetchone() is not None
+
+    def released_error():
+        return {"ok": False, "error": "session-released",
+                "detail": "this recv binding was released while waiting; restart with the current session"}
+
     conn.commit()
     deadline = _now() + args.timeout if args.wait else _now()
     while True:
-        debts = _owed_rows(conn, actor["contact_id"]) if args.wait else []
+        if not binding_is_active():
+            conn.commit()
+            return released_error()
+        debt_probe = _owed_rows(conn, contact_id) if args.wait else []
         now = _now()
         rows = conn.execute(
             "SELECT id FROM inbox_items WHERE to_contact=? AND acked_at IS NULL "
             "AND abandoned_at IS NULL AND (claimed_at IS NULL OR lease_until<=?) "
             "ORDER BY id" + ("" if args.all else " LIMIT 1"),
-            (actor["contact_id"], now),
+            (contact_id, now),
         ).fetchall()
         delivered = []
-        if rows:
+        debts = []
+        if rows or debt_probe:
             conn.execute("BEGIN IMMEDIATE")
+            if not binding_is_active():
+                conn.rollback()
+                return released_error()
+            debts = _owed_rows(conn, contact_id) if args.wait else []
+            rows = conn.execute(
+                "SELECT id FROM inbox_items WHERE to_contact=? AND acked_at IS NULL "
+                "AND abandoned_at IS NULL AND (claimed_at IS NULL OR lease_until<=?) "
+                "ORDER BY id" + ("" if args.all else " LIMIT 1"),
+                (contact_id, now),
+            ).fetchall()
             for candidate in rows:
                 cur = conn.execute(
                     "UPDATE inbox_items SET claimed_at=?,lease_until=?,attempts=attempts+1 "
                     "WHERE id=? AND to_contact=? AND acked_at IS NULL AND abandoned_at IS NULL "
                     "AND (claimed_at IS NULL OR lease_until<=?)",
                     (now, now + args.delivery_lease, candidate["id"],
-                     actor["contact_id"], now),
+                     contact_id, now),
                 )
                 if cur.rowcount:
                     row = conn.execute("SELECT * FROM inbox_items WHERE id=?",
@@ -236,7 +265,7 @@ def cmd_recv(conn, args):
             left = conn.execute(
                 "SELECT COUNT(*) FROM inbox_items WHERE to_contact=? AND acked_at IS NULL "
                 "AND abandoned_at IS NULL AND (claimed_at IS NULL OR lease_until<=?)",
-                (actor["contact_id"], _now()),
+                (contact_id, _now()),
             ).fetchone()[0]
             out = ({"ok": True, "messages": delivered, "pending_left": left}
                    if args.all else {"ok": True, "msg": delivered[0] if delivered else None,
