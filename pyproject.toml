@@ -8,10 +8,10 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]
-bus = "bus:main"
+bus = "agent_bus.cli:main"
 
-[tool.setuptools]
-py-modules = ["bus"]
+[tool.setuptools.packages.find]
+include = ["agent_bus*"]
 
 [build-system]
 requires = ["setuptools>=61"]
