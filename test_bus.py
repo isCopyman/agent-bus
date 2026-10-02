@@ -593,6 +593,13 @@ def test_room_history_search(tmp):
     check("search mode is parser-exclusive with unread, before, and around",
           conflict.returncode == 2 and "not allowed with argument" in conflict.stderr)
 
+    phrase = run(db, "read", "--search", '"needle_pct% phrase"', "--session", "bbbbbb")
+    check("quoted search phrase is matched literally",
+          len(phrase["hits"]) >= 1)
+    unbalanced = run(db, "read", "--search", '"unclosed', "--session", "bbbbbb", expect=2)
+    check("unbalanced quote in search is rejected",
+          unbalanced["error"] == "bad-search-syntax")
+
 
 def test_claim_retire_and_eject(tmp):
     db = fresh(tmp, "lifecycle")

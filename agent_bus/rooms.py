@@ -1,6 +1,7 @@
 """Shared room ledger, membership, mentions, asks, follows, and reads."""
 
 import json
+import shlex
 import re
 import sqlite3
 import time
@@ -431,7 +432,12 @@ def _cmd_search(conn, args):
     actor, error = require_contact(conn, args)
     if error:
         return error
-    terms = [term.strip() for term in (args.search or []) if term.strip()]
+    try:
+        terms = [t for t in shlex.split(" ".join(args.search or []), posix=True) if t]
+    except ValueError:
+        conn.rollback()
+        return {"ok": False, "error": "bad-search-syntax",
+                "detail": "unbalanced quotes in --search"}
     if not terms:
         conn.rollback()
         return {"ok": False, "error": "empty-search"}
