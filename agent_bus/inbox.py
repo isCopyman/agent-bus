@@ -302,9 +302,19 @@ def cmd_ack(conn, args):
     )
     conn.commit()
     if not cur.rowcount:
+        existing = conn.execute(
+            "SELECT attempts,acked_at FROM inbox_items WHERE id=? AND to_contact=?",
+            (args.msgid, actor["contact_id"]),
+        ).fetchone()
+        if (existing and existing["acked_at"] is not None
+                and existing["attempts"] == args.attempt):
+            return {"ok": True, "msgid": args.msgid, "attempt": args.attempt,
+                    "acked_at": existing["acked_at"], "already_acked": True,
+                    "meaning": "the client had already received this exact delivery attempt"}
         return {"ok": False, "error": "stale-or-unknown-delivery", "msgid": args.msgid}
     out = {"ok": True, "msgid": args.msgid, "attempt": args.attempt,
-           "acked_at": t, "meaning": "the client received the message bytes; model work is not implied"}
+           "acked_at": t, "already_acked": False,
+           "meaning": "the client received the message bytes; model work is not implied"}
     if getattr(args, "project", None) or getattr(args, "role", None):
         out["deprecated"] = "bus ack <msgid> --attempt <n> --session <current>"
     return out

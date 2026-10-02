@@ -197,6 +197,9 @@ def test_delivery_and_debts(tmp):
     stale = run(db, "ack", first["id"], "--attempt", 1, "--session", "bbbbbb", expect=2)
     check("stale delivery attempt cannot ACK", stale["error"] == "stale-or-unknown-delivery")
     ack(db, "bbbbbb", second)
+    repeated = ack(db, "bbbbbb", second)
+    check("repeating ACK for the same delivery attempt is idempotent",
+          repeated["ok"] and repeated["already_acked"])
     check("ACKed request becomes debt", len(run(db, "owed", "--session", "bbbbbb")["owed"]) == 1)
     run(db, "send", "--to", "u1", "--session", "bbbbbb", "--reply-to",
         sent["sent"][0]["msgid"], "--body", "result")
@@ -542,6 +545,10 @@ def test_remote_roundtrip(tmp):
         check("remote mark-read makes unread zero", state["rooms"][0]["unread"] == 0)
         remote("send", "--to", "bob", "--session", "aaaaaa", "--body", "request")
         message = remote("recv", "--session", "bbbbbb", "--all")["messages"][-1]
+        check("remote recv reports post-auto-ACK delivery state",
+              message["delivery"]["state"] == "acked"
+              and message["delivery"]["ack_required"] is False
+              and "ack_hint" not in message["delivery"])
         debt = remote("owed", "--session", "bbbbbb")
         check("remote recv auto-ACKs contact inbox", any(item["id"] == message["id"] for item in debt["owed"]))
     finally:

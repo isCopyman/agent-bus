@@ -282,6 +282,12 @@ def _remote_ack_deliveries(args, token, parsed):
         except json.JSONDecodeError:
             ack = {"ok": False, "error": "invalid-ack-response",
                    "stderr": result.get("stderr")}
+        if ack.get("ok"):
+            delivery["state"] = "acked"
+            delivery["acked_at"] = ack.get("acked_at")
+            delivery["ack_required"] = False
+            delivery.pop("lease_until", None)
+            delivery.pop("ack_hint", None)
         results.append(ack)
     return results
 
