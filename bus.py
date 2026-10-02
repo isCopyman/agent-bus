@@ -1658,8 +1658,7 @@ def build_parser():
     return p
 
 
-SKILL_MD = """
----
+SKILL_MD = """---
 name: agent-bus
 description: >-
   Join the local agent message bus to collaborate with other agent sessions

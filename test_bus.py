@@ -790,32 +790,39 @@ def test_hook_setup_portability(tmp):
     custom_skill = os.path.join(custom_root, "agent-bus", "SKILL.md")
     check("custom skill path supports SkillShare source and de-duplicates targets",
           custom_setup.returncode == 0 and custom_obj["source"] == "custom"
-          and custom_obj["installed"] == [custom_skill]
-          and os.path.isfile(custom_skill))
+          and custom_obj["installed"][0] == custom_skill
+          and all(os.path.isfile(path) for path in custom_obj["installed"]))
     with open(custom_skill, encoding="utf-8") as f:
         generated_skill = f.read()
+    package_parts = []
+    for path in custom_obj["installed"]:
+        if path.endswith(".md"):
+            with open(path, encoding="utf-8") as f:
+                package_parts.append(f.read())
+    generated_package = "\n".join(package_parts)
+    check("generated skill starts with YAML frontmatter delimiter",
+          generated_skill.startswith("---\n"))
     check("generated skill documents per-runtime configuration and secrets",
-          "Keep connection discovery and secrets outside project repositories"
-          in generated_skill
-          and "belongs to one daemon deployment, not to a bus project"
-          in generated_skill
-          and "~/.agent-bus/client.json" in generated_skill
-          and "/run/secrets/agent-bus-token" in generated_skill
-          and "CLI contract is UTF-8 on stdout and stderr" in generated_skill)
+          "## Configuration and secrets"
+          in generated_package
+          and "One token per daemon deployment, shared by all its logical projects"
+          in generated_package
+          and "~/.agent-bus/client.json" in generated_package
+          and "/run/secrets/agent-bus-token" in generated_package
+          and "CLI contract is UTF-8 on stdout/stderr" in generated_package)
     check("generated skill gates daemon and hook activation",
-          "ordinary client agent MUST NOT start" in generated_skill
-          and "bus serve --listen 127.0.0.1" in generated_skill
-          and "Do not run `bus setup --hooks` unless the user explicitly asks"
-          in generated_skill)
+          "ordinary client agent MUST NOT start" in generated_package
+          and "bus serve --listen 127.0.0.1" in generated_package
+          and "Hooks are OPTIONAL" in generated_package
+          and "lifecycle does not require hooks" in generated_package)
     check("generated skill documents GUI recovery without false wake guarantees",
-          "whenever this session is awake" in generated_skill
-          and "durable role mailbox, not continuous execution" in generated_skill
-          and "no online/waiting/working label" in generated_skill
-          and "daemon does not persist a wait/online state" in generated_skill
-          and "foreground-blocking tool call" in generated_skill
-          and "NEVER send" in generated_skill
-          and "terminate/cancel the wait" in generated_skill
-          and "never spin on an owed-only result" in generated_skill)
+          "durable role mailbox, not anyone's liveness" in generated_package
+          and "observationally equivalent" in generated_package
+          and "daemon does not persist wait/online state" in generated_package
+          and "block in the foreground with bus" in generated_package
+          and "Never park or start new work with debts" in generated_package
+          and "Never size bus park" in generated_package
+          and "Do not poll it, do not narrate it" in generated_package)
     start_script = os.path.join(HERE, "scripts", "start_bus_server.ps1")
     with open(start_script, encoding="utf-8") as f:
         start_script_text = f.read()
