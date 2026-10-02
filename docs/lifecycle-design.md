@@ -131,6 +131,10 @@ server selects posts after last_read_post_id
 Historical `before` and `around` reads never advance the cursor. A mark-read
 may only move forward to a post in that room.
 
+For a direct local CLI execution, stdout is flushed first and the same process
+then advances the cursor. A daemon-side subprocess must not do this early; the
+remote client advances only after the HTTP response and attachments arrive.
+
 Room following creates notification hints, not copies of the ledger. A new post
 updates an existing unclaimed follow item using structured first/last/count
 fields, or creates a new item if the older one has already been claimed. All

@@ -57,7 +57,7 @@ HTTP envelope 中携带 `harness` 和当前工作目录 basename，守护进程�
 
 ### 3.2 人类联系人
 
-`bus whoami --human --name 我` 生成 kind=human 的联系人，凭证是 `~/.agent-bus/human-credential`（权限仅本人可读，不打印）。人的命令自动读这个文件，不用传 `--session`。
+`bus whoami --human --name 我` 生成 kind=human 的联系人，凭证是 `~/.agent-bus/human-credential`（权限仅本人可读，不打印）。人的后续命令显式带 `--human`（或设置 `BUS_HUMAN=1`）后读取此文件，不用传 `--session`；普通命令缺少 session 时绝不隐式回退成人类身份。
 
 ### 3.3 认领（会话 ID 换了）
 
@@ -267,6 +267,8 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 
 - 所有身份命令接受旧参数 `--as`、`--from`、`--project`。
 - `--project P`：若存在同名群，`--to X` 优先按 P 群 alias 解析，再走正常联系人解析。
+- 旧地址 `--to P:R`：按 P 群 alias R 解析并返回 deprecated 提示；即使调用方另带
+  自己所在的 `--project`，P 仍是收件目标群。
 - `--as/--from R`：同时带 `--project P` 时，校验 R 等于调用者在 P 群里的 alias，
   否则报 `session-mismatch`；没有 `--project` 时忽略。
 - `register --as R --project P --session S`：已绑定会话返回成功；若尚未加入 P，

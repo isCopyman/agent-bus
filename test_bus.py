@@ -109,13 +109,18 @@ def test_identity_concurrency_prefix_and_human(tmp):
                       "BUS_HUMAN_CREDENTIAL": human_credential})
     first = subprocess.run([sys.executable, BUS, "whoami", "--human", "--name", "person"],
                            env=human_env, capture_output=True, text=True)
-    second = subprocess.run([sys.executable, BUS, "contacts"], env=human_env,
+    second = subprocess.run([sys.executable, BUS, "contacts", "--human"], env=human_env,
                             capture_output=True, text=True)
     first_json, second_json = json.loads(first.stdout), json.loads(second.stdout)
     check("human credential persists without exposing it",
           first.returncode == second.returncode == 0 and first_json["kind"] == "human"
           and second_json["self"] == first_json["contact"]
           and open(human_credential, encoding="utf-8").read().strip() not in first.stdout)
+    accidental = subprocess.run([sys.executable, BUS, "contacts"], env=human_env,
+                                capture_output=True, text=True)
+    check("missing session never falls back to human identity",
+          accidental.returncode == 2 and json.loads(accidental.stdout)["error"]
+          == "session-required")
 
 
 def test_legacy_compatibility(tmp):
@@ -152,6 +157,12 @@ def test_legacy_compatibility(tmp):
     leaving = run(db, "leave", "--as", "alice", "--project", "demo",
                   "--session", "aaaaaa", expect=2)
     check("ambiguous legacy exit refuses with replacement", leaving["deprecated"].startswith("bus room leave"))
+    cross = run(db, "send", "--to", "dev:alice-dev", "--from", "bob",
+                "--project", "demo", "--session", "bbbbbb", "--body", "cross-project")
+    cross_pending = run(db, "inbox", "--session", "aaaaaa")["pending"]
+    check("legacy project-role address resolves the target room alias",
+          "deprecated" in cross and any(item["body"] == "cross-project"
+                                        for item in cross_pending))
 
     takeover_db = fresh(tmp, "legacy-takeover")
     run(takeover_db, "register", "--as", "worker", "--project", "demo",
@@ -206,17 +217,22 @@ def test_rooms_mentions_reads_and_follow(tmp):
                "--body", "question", "--mention", "bob-role", "--ask")
     check("structured mention resolves room alias", post["mentions"] == ["u2"] and post["ask"])
     mention = drain_and_ack(db, "bbbbbb")[0]
-    check("mentioned member receives ask inbox item", mention["kind"] == "mention" and mention["post_id"] == 1)
+    check("mentioned member receives room-aware ask hint",
+          mention["kind"] == "mention" and mention["post_id"] == 1
+          and mention["room_name"] == "team"
+          and "bus post --room r1 --reply-to 1" in mention["reply_hint"])
     check("ACKed room ask becomes independent debt", len(run(db, "owed", "--session", "bbbbbb")["owed"]) == 1)
     unread = run(db, "read", "--room", "team", "--session", "bbbbbb")
-    check("read returns advance token without mutating cursor", unread["advance_to"] == 1)
-    before_mark = run(db, "rooms", "--session", "bbbbbb")["rooms"][0]["unread"]
+    after_local_read = run(db, "rooms", "--session", "bbbbbb")["rooms"][0]["unread"]
+    check("local read advances only after stdout delivery",
+          unread["advance_to"] == 1 and after_local_read == 0)
     run(db, "mark-read", "--room", "team", "--post", 1, "--session", "bbbbbb")
     after_mark = run(db, "rooms", "--session", "bbbbbb")["rooms"][0]["unread"]
-    check("mark-read advances only after explicit byte receipt", before_mark == 1 and after_mark == 0)
+    check("explicit mark-read remains idempotent", after_mark == 0)
     run(db, "post", "--room", "team", "--session", "bbbbbb", "--body", "answer",
-        "--reply-to", 1)
-    check("same-room structured post reply clears ask", run(db, "owed", "--session", "bbbbbb")["owed"] == [])
+        "--reply-to", 1, "--mention", "u1")
+    check("following mention reply hint clears the room ask",
+          run(db, "owed", "--session", "bbbbbb")["owed"] == [])
     run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", "news 1")
     run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", "news 2")
     carol_pending = run(db, "inbox", "--session", "cccccc")["pending"]
@@ -386,6 +402,11 @@ def test_hooks_setup_and_gc(tmp):
     skill_file = setup["installed"][0]
     text = open(skill_file, encoding="utf-8").read()
     check("generated skill uses contact BOOT", text.startswith("---\n") and "bus whoami" in text and "shared append-only" in text)
+    waiting = open(os.path.join(os.path.dirname(skill_file), "references", "waiting.md"),
+                   encoding="utf-8").read()
+    check("generated skill preserves harness-specific waiting recipes",
+          all(term in waiting for term in ("Claude Code", "Codex", "Grok Build",
+                                           "yield_time_ms", "write_stdin")))
 
     from agent_bus.setup import _merge_hook
     old_hook = [{"hooks": [{"type": "command",
@@ -413,6 +434,15 @@ def test_hooks_setup_and_gc(tmp):
     check("GC preserves room-history blobs and removes true orphans",
           post["post"] == 1 and os.path.isfile(room_blob) and not os.path.exists(orphan)
           and collected["removed"]["blobs"] >= 1)
+    run(db, "post", "--room", "files", "--session", "aaaaaa", "--body", "question",
+        "--mention", "u2", "--ask")
+    ask = run(db, "recv", "--session", "bbbbbb")["msg"]
+    ack(db, "bbbbbb", ask)
+    stop = subprocess.run([sys.executable, BUS, "hook-context", "--event", "stop"],
+                          input=json.dumps({"session_id": "bbbbbb-two"}), env=env,
+                          capture_output=True, text=True)
+    check("Stop hook identifies room ask by room and post",
+          stop.returncode == 2 and "room r1 post 2 from u1" in stop.stderr)
 
 
 def free_port():
@@ -446,6 +476,7 @@ def test_remote_roundtrip(tmp):
         remote_env = clean_env()
         remote_env["BUS_URL"] = url
         remote_env["BUS_TOKEN_FILE"] = token_file
+        remote_env["BUS_HUMAN_CREDENTIAL"] = os.path.join(tmp, "remote-human-credential")
 
         def remote(*argv, expect=0):
             proc = subprocess.run([sys.executable, BUS, *map(str, argv)], env=remote_env,
@@ -455,6 +486,10 @@ def test_remote_roundtrip(tmp):
 
         remote("whoami", "--session", "aaaaaa-remote", "--name", "alice")
         remote("whoami", "--session", "bbbbbb-remote", "--name", "bob")
+        human = remote("whoami", "--human", "--name", "person")
+        check("remote human credential is forwarded instead of replaced on server",
+              human["kind"] == "human" and remote("contacts", "--human")["self"]
+              == human["contact"])
         remote("room", "create", "remote-room", "--session", "aaaaaa", "--members", "u2")
         remote("post", "--room", "remote-room", "--session", "aaaaaa", "--body", "hello")
         read = remote("read", "--room", "remote-room", "--session", "bbbbbb")

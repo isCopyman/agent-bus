@@ -63,6 +63,8 @@ def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--session", default=argparse.SUPPRESS,
                         help="current session id or unique prefix of at least 6 characters")
+    common.add_argument("--human", action="store_true", default=argparse.SUPPRESS,
+                        help="use the local human credential explicitly")
     common.add_argument("--project", default=argparse.SUPPRESS,
                         help="deprecated room-scoped compatibility alias")
     common.add_argument("--url", default=argparse.SUPPRESS)
@@ -81,7 +83,6 @@ def build_parser():
 
     who = sub.add_parser("whoami", parents=[common])
     who.add_argument("--name")
-    who.add_argument("--human", action="store_true")
     rename = sub.add_parser("name", parents=[common])
     rename.add_argument("new_name")
     contacts = sub.add_parser("contacts", parents=[common])
@@ -226,10 +227,11 @@ def main():
     args = build_parser().parse_args(raw_argv)
     args.db = getattr(args, "db", None)
     args.session = getattr(args, "session", None) or _runtime_session()
-    if args.cmd == "whoami" and getattr(args, "human", False):
-        args.session = _human_credential(create=True)
-    elif not args.session:
-        args.session = _human_credential(create=False)
+    use_human = (getattr(args, "human", False)
+                 or os.environ.get("BUS_HUMAN", "").casefold() in ("1", "true", "yes"))
+    forwarded_human = os.environ.get("BUS_REMOTE_EXECUTION") == "1" and args.session
+    if use_human and not forwarded_human:
+        args.session = _human_credential(create=args.cmd == "whoami")
     args.project = getattr(args, "project", None)
     args.ca = getattr(args, "ca", None)
     args.client_harness = getattr(args, "client_harness", None) or _harness_name()
@@ -299,7 +301,13 @@ def main():
             result = handlers[args.cmd](conn, args)
         else:
             result = _not_implemented(args)
-        raise SystemExit(_emit(result))
+        code = _emit(result)
+        if (code == 0 and args.cmd == "read" and result.get("advance_to") is not None
+                and os.environ.get("BUS_REMOTE_EXECUTION") != "1"):
+            args.room = result["room"]
+            args.post = result["advance_to"]
+            cmd_mark_read(conn, args)
+        raise SystemExit(code)
     finally:
         conn.close()
 

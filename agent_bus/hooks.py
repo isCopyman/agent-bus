@@ -56,8 +56,13 @@ def cmd_hook_context(conn, args):
         sys.stderr.write(f"[agent-bus] u{actor['contact_id']} still owes {len(debts)} replies; "
                          "already nudged once, allowing stop.\n")
         return 0
-    summary = "; ".join(f"item {row['id']} from u{row['from_contact']}"
-                        for row in debts)
+    def debt_label(row):
+        if row["kind"] == "mention":
+            return (f"room r{row['room_id']} post {row['post_id']} "
+                    f"from u{row['from_contact']}")
+        return f"item {row['id']} from u{row['from_contact']}"
+
+    summary = "; ".join(debt_label(row) for row in debts)
     sys.stderr.write(f"[agent-bus] You owe {len(debts)} replies ({summary}). "
                      "Reply to each structured request before stopping.\n")
     return 2

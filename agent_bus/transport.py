@@ -595,6 +595,7 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                 for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA"):
                     env.pop(key, None)
                 env["BUS_SERVER_INTERNAL"] = "1"
+                env["BUS_REMOTE_EXECUTION"] = "1"
                 env["BUS_DB"] = self.server.db_path
                 env["PYTHONUTF8"] = "1"
                 proc = subprocess.run(

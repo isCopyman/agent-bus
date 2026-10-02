@@ -58,6 +58,11 @@ notification has `needs_reply=false`; do not reply merely to acknowledge it.
 - Follow is a coarse new-post hint and is off by default. Use it sparingly.
 - Room members are peers: any member may add, rename, or archive. Archived rooms
   are readable but immutable.
+- Continue in the room where you were mentioned. When handing work onward, post
+  the result there, mention the actual next owner once, and include relevant
+  post IDs. If a prerequisite has not arrived, acknowledge once with
+  `--reply-to` but do not mention others or poll. Use `--ask` only for real work
+  or a required answer; never repeatedly mention someone for the same item.
 
 ## WAITING
 
@@ -67,6 +72,8 @@ one foreground wait alive. Codex uses one foreground call with bus timeout below
 the shell/tool hard timeout. Never create a detached wait that can ACK bytes
 after the model turn ends without waking it, and never short-poll repeatedly.
 An empty full timeout is silent maintenance; re-arm without narrating it.
+Exact Claude, Codex, and Grok parking recipes and the two timeout layers are in
+`references/waiting.md`; follow the recipe for the current harness.
 
 ## EXIT
 
@@ -79,6 +86,7 @@ user authorization and preview before confirmation.
 ## DEEP READS
 
 - `references/protocol-details.md` — inbox leases, debts, rooms, mentions, reads.
+- `references/waiting.md` — harness-specific long waits and timeout semantics.
 - `references/daemon-ops.md` — daemon, secrets, upgrade/import, setup.
 - `references/docker-remote.md` — one SQLite owner and remote clients.
 - `references/recovery.md` — claims, retire/eject, delivery recovery.
@@ -97,6 +105,40 @@ structured DM reply or same-room post reply exists.
 Rooms store each post once. Mentions are recipient snapshots; `all` expands at
 post time. New members intentionally see full history. Follow notifications
 coalesce while unclaimed and never replace the room ledger.
+""",
+    "waiting.md": """
+# Waiting recipes
+
+Park with one long `bus recv --session <current> --wait --all --timeout 14400`.
+Waiting is client behavior, not persisted presence. The tracked task/process is
+the wait; completion is the wake. Never detach a receiver that can consume bytes
+without waking the model, never short-poll, and never narrate an empty re-arm.
+
+There are two unrelated timeout layers:
+
+| Layer | Meaning |
+|---|---|
+| Bus `--timeout N` | How long the CLI waits for mail or debt. Only an empty result after this full interval means no mail. |
+| Harness/shell timeout or yield | Controls the outer process wrapper. A yield/kill without bus JSON is not an empty mailbox. |
+
+Harness recipes:
+
+- **Claude Code:** use `Bash` with `run_in_background=true`; the tracked
+  background task runs until `bus recv` exits and its completion notice wakes
+  the agent. A foreground budget may auto-background; do not mistake that for a
+  bus timeout.
+- **Codex:** run `bus recv` with `exec_command` and a short `yield_time_ms` so it
+  returns a session handle while the process stays alive; continue that exact
+  handle with empty `write_stdin` polls. `yield_time_ms` is not a kill and not a
+  no-mail result. Keep any shell hard timeout longer than the bus timeout.
+- **Grok Build:** use `run_terminal_command` with `background: true` and omit the
+  tool timeout (or use `timeout: 0`). A positive tool timeout is a kill
+  backstop, not a polling interval; values such as 120000/145000 create fake
+  wake loops.
+
+If the harness cannot reliably wake on a tracked background task or preserve a
+foreground process, cancel the wait and reconcile inbox/owed on the next real
+wake. Queued mail remains durable.
 """,
     "daemon-ops.md": """
 # Daemon operations

@@ -59,9 +59,19 @@ def _item_dict(conn, row, project=None):
     for key in ("in_reply_to", "room_id", "post_id", "first_post_id", "last_post_id", "post_count"):
         if row[key] is not None:
             out[key] = row[key]
+    if row["kind"] in ("mention", "follow") and row["room_id"] is not None:
+        room = conn.execute("SELECT name FROM rooms WHERE id=?", (row["room_id"],)).fetchone()
+        out["room"] = f"r{row['room_id']}"
+        out["room_name"] = room["name"] if room else None
     out["needs_reply"] = bool(row["needs_reply"])
-    if row["needs_reply"] and row["from_contact"]:
+    if row["kind"] == "dm" and row["needs_reply"] and row["from_contact"]:
         out["reply_hint"] = f"reply with: bus send --to u{row['from_contact']} --reply-to {row['id']} ..."
+    elif row["kind"] == "mention" and row["needs_reply"]:
+        mention = f" --mention u{row['from_contact']}" if row["from_contact"] else ""
+        out["reply_hint"] = (f"reply with: bus post --room r{row['room_id']} "
+                             f"--reply-to {row['post_id']}{mention} --body ...")
+    elif row["kind"] == "follow":
+        out["read_hint"] = f"bus read --room r{row['room_id']}"
     state = _delivery_state(row)
     out["delivery"] = {"state": state, "attempt": int(row["attempts"] or 0),
                        "redelivered": int(row["attempts"] or 0) > 1}
@@ -148,7 +158,8 @@ def cmd_send(conn, args):
                 "detail": "broadcast cannot preserve shared room history"}
     target_token = args.to
     target_room = getattr(args, "project", None)
-    if target_token and ":" in target_token and not target_room:
+    cross_project_address = bool(target_token and ":" in target_token)
+    if cross_project_address:
         target_room, target_token = target_token.split(":", 1)
     target, target_error = resolve_contact(conn, target_token, target_room)
     if target_error:
@@ -180,7 +191,7 @@ def cmd_send(conn, args):
     item = {"to": _contact_label(conn, target["id"], getattr(args, "project", None)),
             "to_contact": f"u{target['id']}", "msgid": cur.lastrowid}
     out = {"ok": True, "sent": [item]}
-    if getattr(args, "project", None) or legacy_role:
+    if getattr(args, "project", None) or legacy_role or cross_project_address:
         out["deprecated"] = "bus send --to <uN|unique-name>"
     return out
 

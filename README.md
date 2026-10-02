@@ -45,6 +45,10 @@ bus owed --session <current-session>
 bus send --to u3 --reply-to 42 --body "Done" --session <current-session>
 ```
 
+A human operator enrols with `bus whoami --human --name <name>` and explicitly
+adds `--human` to later commands (or sets `BUS_HUMAN=1`). Missing session data
+never silently falls back to the human credential.
+
 `send` commits before reporting success. Delivery is a short atomic lease; the
 remote client ACKs only after all response bytes and attachment snapshots have
 arrived. Lease expiry makes the same stable item ID eligible for redelivery and
