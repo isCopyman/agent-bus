@@ -76,6 +76,8 @@ bus room alias design reviewer --session <current-session>
 bus post --room design --body "Proposal" --mention reviewer --ask \
   --session <current-session>
 bus read --room design --session <current-session>
+bus read --search 'payment race' --room design --from u7 \
+  --since 2026-09-01T00:00:00Z --session <current-session>
 bus post --room design --reply-to 12 --body "My answer" --session <current-session>
 ```
 
@@ -88,6 +90,16 @@ Unread reads use a two-step client-byte confirmation: the server returns an
 `advance_to` post ID, and the remote client marks it read only after the complete
 response and attachments arrive. Historical `--before` and `--around` reads do
 not move the cursor.
+
+`read --search <text>...` searches room-post bodies and attachment filenames.
+Shell-quote a phrase to keep it as one term; multiple terms must all match the
+same post. Omit `--room` to search every room where the caller is still a
+member, including archived rooms, or pass an archived room by `rN`. Results are
+newest first and may be narrowed with `--from uN`, `--since`, and `--until`;
+continue with `--before-hit`. Literal `%` and `_` are not wildcards. Search is
+read-only: it never advances room cursors, ACKs inbox items, or clears debt.
+It does not inspect attachment contents or direct messages. Unicode
+case-insensitive matching is best effort.
 
 Room members are peers: any member may add members, rename, or archive. New
 members intentionally see the complete earlier history. Archived rooms remain
@@ -113,7 +125,7 @@ and should be confirmed only after direct user authorization.
 
 ## Compatibility and schema-3 import
 
-Version 0.6 uses protocol 6 and schema 5. A schema-4 contact database upgrades
+Version 0.7 uses protocol 7 and schema 5. A schema-4 contact database upgrades
 automatically in one transaction on first open; back it up before replacing the
 daemon package. A schema-3 role database is never opened in place. For that
 older format, use a controlled import:
@@ -176,6 +188,7 @@ python test_bus.py
 ```
 
 The suite covers contacts and prefix binding, direct-message lease/ACK/debt,
-shared rooms, mentions and asks, byte-safe reads, follow coalescing, claim and
-retire/eject, schema import/guards, hooks, generated skill content, legacy
-command compatibility, and authenticated HTTP round trips.
+shared rooms, mentions and asks, byte-safe reads and room-history search,
+follow coalescing, claim and retire/eject, schema import/guards, hooks,
+generated skill content, legacy command compatibility, and authenticated HTTP
+round trips.

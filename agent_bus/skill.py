@@ -67,6 +67,10 @@ not a transferable address.
 - Use `bus rooms` and `bus room info <room>` for factual membership/unread data.
 - `bus read --room <room>` advances read position only after all bytes and
   attachments reach the client. Historical `--before/--around` reads do not.
+- `bus read --search <text>... [--room <room>]` searches only current room
+  memberships (including archived rooms), across post bodies and attachment
+  filenames. It never advances reads, ACKs inbox items, or clears debt. Search
+  does not include attachment contents or DMs; use `--around <post>` for context.
 - Text that looks like `@name` is inert. Notify with `--mention`; add `--ask`
   only when a reply is genuinely required. `--ask` requires a mention.
 - `--reply-to` quotes a room post but does not notify its author. Add an explicit
@@ -123,6 +127,13 @@ structured DM reply or same-room post reply exists.
 Rooms store each post once. Mentions are recipient snapshots; `all` expands at
 post time. New members intentionally see full history. Follow notifications
 coalesce while unclaimed and never replace the room ledger.
+
+`bus read --search <text>...` is a read-only view over room history. Omit
+`--room` to search all current memberships, including archived rooms. Multiple
+terms are ANDed; shell-quote phrases. Filters include `--from uN`, `--since`,
+`--until`, and `--before-hit`. It searches post bodies and attachment filenames,
+not attachment contents or DMs, and never advances a room cursor or changes
+inbox/debt state.
 """,
     "waiting.md": """
 # Waiting recipes
@@ -162,9 +173,9 @@ wake. Queued mail remains durable.
 # Daemon operations
 
 One daemon owns one local SQLite database and blob directory. Use token auth;
-public endpoints require TLS/VPN. Version 0.6 uses protocol 6/schema 5. An
+public endpoints require TLS/VPN. Version 0.7 uses protocol 7/schema 5. An
 existing schema-4 contact database is
-upgraded automatically in one transaction when 0.6 starts; back it up before
+upgraded automatically in one transaction when 0.7 starts; back it up before
 the package/daemon upgrade. Schema-3 still requires the explicit legacy import.
 
 Run `bus setup --scope global` after package upgrades. Hooks are optional and

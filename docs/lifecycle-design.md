@@ -1,7 +1,7 @@
 # Agent-bus lifecycle design (contact + DM + room model)
 
-Status: final consensus for the contact/room redesign, extended for the 0.6
-naming and discovery model. This document supersedes the former
+Status: final consensus for the contact/room redesign, extended through the 0.7
+room-history search model. This document supersedes the former
 `(project, role)` seat lifecycle.
 
 ## 1. Boundary
@@ -173,6 +173,17 @@ server selects posts after last_read_post_id
 Historical `before` and `around` reads never advance the cursor. A mark-read
 may only move forward to a post in that room.
 
+Room-history search is another read-only ledger view. `read --search` may be
+scoped to one current membership or, without `--room`, all rooms where the
+caller remains a member, including archived rooms. Results are ordered by the
+globally unique post ID and paged with `before-hit`; filters use stable author
+addresses and inclusive timestamps. Search covers post bodies and decoded
+attachment filenames, never attachment contents or direct-message inbox rows.
+It does not advance a read cursor, ACK an inbox item, or clear debt. Literal SQL
+wildcards are escaped and final matching is performed on decoded text; Unicode
+case-insensitive behavior remains best effort without a normalized search
+index.
+
 For a direct local CLI execution, stdout is flushed first and the same process
 then advances the cursor. A daemon-side subprocess must not do this early; the
 remote client advances only after the HTTP response and attachments arrive.
@@ -246,7 +257,7 @@ rooms. GC may prune old terminal inbox items and truly orphaned blobs, but it
 must scan references from both `room_posts` and `inbox_items`; it never prunes
 pending items, debts, contacts, bindings, or room history.
 
-Version 0.6 uses schema 5 and protocol 6. Opening a schema-3 role database as
+Version 0.7 uses schema 5 and protocol 7. Opening a schema-3 role database as
 the active daemon database fails without mutation, as does opening a future
 schema. An existing schema-4 contact database upgrades in place in one
 `BEGIN IMMEDIATE` transaction: display-name uniqueness is removed, provably

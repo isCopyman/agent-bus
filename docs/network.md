@@ -176,6 +176,10 @@ diagnostics as UTF-8 in wrappers, scripts, and CI rather than using host locale.
 the JSON `attachments[].file` value is rewritten to that local path. No Windows
 path is handed to a Linux or remote agent.
 
+Room-history search returns matching attachment filenames as metadata under
+`attachment_matches`; it does not fetch or search blob contents. Use a normal
+room read around the returned post ID when the actual attachment is needed.
+
 The client defaults to 64 MiB per attachment (`BUS_MAX_ATTACHMENT_MB`); the
 server defaults to a 96 MiB request body (`--max-request-mb`). Large artifacts
 should stay in an artifact store with only a reference sent over the bus.

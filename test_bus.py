@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Regression tests for agent-bus 0.6. Stdlib only: python test_bus.py"""
+"""Regression tests for agent-bus 0.7. Stdlib only: python test_bus.py"""
 
 import json
 import os
@@ -783,6 +783,12 @@ def test_hooks_setup_and_gc(tmp):
     check("generated skill preserves confirmed nickname routing through uN",
           "nickname-to-`uN` mapping" in text and "actual bus send" in text
           and "only to inspect candidates" in text and "never choose a" in text)
+    protocol_details = open(
+        os.path.join(os.path.dirname(skill_file), "references", "protocol-details.md"),
+        encoding="utf-8").read()
+    check("generated skill documents side-effect-free room search",
+          "bus read --search" in text and "attachment contents or DMs" in text
+          and "never advances a room cursor" in protocol_details)
     waiting = open(os.path.join(os.path.dirname(skill_file), "references", "waiting.md"),
                    encoding="utf-8").read()
     check("generated skill preserves harness-specific waiting recipes",
@@ -854,7 +860,7 @@ def test_remote_roundtrip(tmp):
                 raise AssertionError(server.stderr.read())
             try:
                 with urllib.request.urlopen(url + "/v1/health", timeout=0.1) as response:
-                    if json.loads(response.read())["protocol"] == 6:
+                    if json.loads(response.read())["protocol"] == 7:
                         break
             except Exception:
                 time.sleep(0.03)
