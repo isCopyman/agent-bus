@@ -38,8 +38,10 @@ unique prefix of at least six characters.
 bus whoami --session <current-full-session-id>
 bus name reviewer --session <current-session>
 bus contacts --session <current-session>
+bus contacts --find "payment refactor" --session <current-session>
 
 bus send --to u7 --body "Please review this" --session <current-session>
+bus send --to reviewer --room design --body "Private follow-up" --session <current-session>
 bus recv --wait --all --timeout 570 --session <current-session>
 bus owed --session <current-session>
 bus send --to u3 --reply-to 42 --body "Done" --session <current-session>
@@ -48,6 +50,14 @@ bus send --to u3 --reply-to 42 --body "Done" --session <current-session>
 A human operator enrols with `bus whoami --human --name <name>` and explicitly
 adds `--human` to later commands (or sets `BUS_HUMAN=1`). Missing session data
 never silently falls back to the human credential.
+
+Display names may repeat. `uN` is the stable address; session titles, room
+aliases, and wait activity are discovery facts rather than identity. Ambiguous
+routes return candidate cards. Fuzzy `contacts --find` never sends, and
+presence never breaks a tie. `whoami` records an exactly matched client session
+title when available, keeps ten recent distinct titles, and never overwrites a
+manual name. `send --room` supplies room-alias context for a DM; it does not
+post to that room.
 
 `send` commits before reporting success. Delivery is a short atomic lease; the
 remote client ACKs only after all response bytes and attachment snapshots have
@@ -81,7 +91,8 @@ not move the cursor.
 
 Room members are peers: any member may add members, rename, or archive. New
 members intentionally see the complete earlier history. Archived rooms remain
-readable but immutable. Following a room is optional and coalesces unclaimed
+readable and immutable by `rN`; archiving releases the room name for reuse, and
+name lookup selects only unarchived rooms. Following a room is optional and coalesces unclaimed
 new-post hints instead of copying room history.
 
 ## Identity recovery and retirement
@@ -102,17 +113,19 @@ and should be confirmed only after direct user authorization.
 
 ## Compatibility and schema-3 import
 
-Version 0.5 uses protocol 5 and schema 4. A schema-3 role database is never
-opened in place. During a controlled cutover:
+Version 0.6 uses protocol 6 and schema 5. A schema-4 contact database upgrades
+automatically in one transaction on first open; back it up before replacing the
+daemon package. A schema-3 role database is never opened in place. For that
+older format, use a controlled import:
 
 ```bash
 bus import-legacy /path/to/old-bus.db --db /path/to/new-bus.db --dry-run
 bus import-legacy /path/to/old-bus.db --db /path/to/new-bus.db
 ```
 
-Import requires an empty schema-4 target, reads the old database without
+Import requires an empty schema-5 target, reads the old database without
 modifying it, merges duplicate session identities, creates one room per old
-project, preserves mapped message IDs/delivery facts, resets unACKed leases to
+project, preserves duplicate display names and mapped message IDs/delivery facts, resets unACKed leases to
 pending, and reports skipped rows.
 
 Already-running agents may keep using the old `register`, `--project`, `--as`,
@@ -128,6 +141,11 @@ the daemon performs bounded read polling; no wait means mail remains pending.
 Keep one foreground or runtime-tracked wait whose completion actually wakes the
 model. Do not leave a detached receiver that can ACK bytes after the model turn
 has ended.
+
+The HTTP parent exposes only the instantaneous fact that a recv request is
+active plus its last end time. This can flicker between long-poll slices, is
+used for display/advisory send hints only, and never proves that a model is
+online or will act.
 
 Hooks are optional:
 

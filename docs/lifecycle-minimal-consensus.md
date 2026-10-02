@@ -1,6 +1,6 @@
 # Agent-bus 生命周期：最小共识
 
-> 历史稿，仅记录 0.4 角色邮箱阶段的取舍。0.5 的权威规范是
+> 历史稿，仅记录 0.4 角色邮箱阶段的取舍。当前权威规范是
 > [`lifecycle-design.md`](lifecycle-design.md) 与
 > [`wechat-model-design.zh-CN.md`](wechat-model-design.zh-CN.md)。
 

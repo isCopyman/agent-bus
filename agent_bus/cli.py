@@ -1,4 +1,4 @@
-"""Command-line parsing and dispatch for agent-bus 0.5."""
+"""Command-line parsing and dispatch for agent-bus 0.6."""
 
 import argparse
 import os

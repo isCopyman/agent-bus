@@ -53,7 +53,7 @@ def _init_schema(conn):
     if ver in (1, 2, 3) or legacy_tables:
         raise SchemaError(
             "legacy-db-unsupported",
-            f"role-mailbox schema {ver or 'legacy'} cannot be opened as a 0.5 database",
+            f"role-mailbox schema {ver or 'legacy'} cannot be opened as a 0.6 database",
             "back it up, create an empty database, then run `bus import-legacy <old-bus.db>`",
         )
     conn.executescript(

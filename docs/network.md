@@ -164,8 +164,8 @@ fragile than supervising SSH tunnels.
 ## 4. Commands and attachments
 
 Every client forwards contact, inbox, room, lifecycle, GC, and hook operations
-to the daemon. Deprecated role/project commands are also forwarded during the
-0.5 transition.
+to the daemon. Deprecated role/project commands remain forwarded during the
+temporary compatibility period but are hidden from normal help.
 
 `recv --wait --all` is the recommended HTTP long-poll: it returns the current
 ready batch plus any `owed` reminders and preserves its requested timeout.

@@ -1,7 +1,8 @@
 # Agent-bus lifecycle design (contact + DM + room model)
 
-Status: final consensus for the incompatible 0.5 redesign. This document
-supersedes the former `(project, role)` seat lifecycle.
+Status: final consensus for the contact/room redesign, extended for the 0.6
+naming and discovery model. This document supersedes the former
+`(project, role)` seat lifecycle.
 
 ## 1. Boundary
 
@@ -47,6 +48,39 @@ Invariants:
 5. Silence never releases a binding. Only claim, retire, or explicitly
    authorized eject changes it.
 6. `last_seen` records the last bus interaction and is never a liveness claim.
+
+### Naming and discovery
+
+Contact identity, endpoint binding, presentation, room context, and wait
+activity are separate layers. `uN` is the immutable public address. A display
+name is mutable presentation and may be shared by any number of active
+contacts. Room aliases remain unique only among current members of that room
+and may collide with display names.
+
+Names use stripped NFKC + Unicode casefold keys for comparison. Explicit names
+are `manual`. Without one, `whoami` uses an exactly matched client session title
+as a frozen `title_seed`, otherwise a tool-and-directory `fallback`. A fallback
+may upgrade once when the first valid title appears; automatic metadata never
+overwrites a manual name or subsequently tracks task-title changes. Each
+contact keeps at most ten distinct recent title facts for directory search.
+
+Direct recipient resolution is deterministic:
+
+1. An active `uN` resolves directly.
+2. An explicit room context makes that room's alias authoritative; the context
+   selects a DM recipient and does not post to the room.
+3. Without explicit context, equal aliases across the sender's common rooms
+   form a determinate source only when all point to one contact. An exact global
+   display name forms a determinate source only when exactly one active contact
+   has it.
+4. Every determinate source must name the same `uN`; disagreement returns
+   candidate cards instead of applying precedence.
+
+Fuzzy directory search covers display names, current/recent titles, and room
+aliases, but is read-only. Candidate cards expose match reasons and factual
+metadata, never credentials. The three safety prohibitions are: fuzzy search
+never routes; presence never decides identity; automatic metadata never
+overwrites a human-selected name.
 
 Claim is an atomic transaction. It releases the previous binding, returns that
 binding's unACKed delivery leases to pending, creates the new binding, and
@@ -120,8 +154,9 @@ later membership or name changes cannot alter the original ask semantics.
 
 New members may read the complete earlier ledger by product decision. Leaving
 does not delete history, and rejoining preserves the member's previous read
-cursor. Archived rooms remain readable but reject posts and membership/name
-changes.
+cursor. Archived rooms remain readable by `rN` but reject posts and
+membership/name changes. A room name is unique only among unarchived rooms;
+archiving releases it, and name-based lookup never selects an archived room.
 
 An unread room read has client-byte semantics analogous to inbox ACK:
 
@@ -163,7 +198,12 @@ returning control to the model.
 
 When no wait call exists, no delivery is attempted. Items remain pending. The
 daemon does not persist a wait, online, working, heartbeat, stalled, or
-automatic-reassignment state.
+automatic-reassignment state. Its parent HTTP process may count currently
+active recv requests by binding under a lock and remember the last request-end
+time in memory. These are advisory presence facts only: sliced long polling can
+briefly report no active wait, and neither field participates in routing. A
+send may therefore add a snapshot hint that durable mail is waiting for a later
+recv, but commit success is the only delivery guarantee.
 
 ## 7. GUI recovery obligation
 
@@ -204,16 +244,20 @@ rooms. GC may prune old terminal inbox items and truly orphaned blobs, but it
 must scan references from both `room_posts` and `inbox_items`; it never prunes
 pending items, debts, contacts, bindings, or room history.
 
-Version 0.5 uses schema 4 and protocol 5. Opening a schema-3 role database as
+Version 0.6 uses schema 5 and protocol 6. Opening a schema-3 role database as
 the active daemon database fails without mutation, as does opening a future
-schema. The separate `import-legacy` command reads a backed-up schema-3 database
-and populates an empty schema-4 database in one transaction. It preserves
+schema. An existing schema-4 contact database upgrades in place in one
+`BEGIN IMMEDIATE` transaction: display-name uniqueness is removed, provably
+generated `role@project[-N]` names are restored from room aliases, and the room
+table is rebuilt with an unarchived-only unique name index. The separate
+`import-legacy` command reads a backed-up schema-3 database and populates an
+empty schema-5 database in one transaction. It preserves
 mapped identity/session bindings, creates one room per old project, preserves
 mapped message IDs and delivery facts, resets unACKed leases to pending, and
 advances SQLite sequences. Unmapped rows are skipped and reported. Client and
 daemon protocol versions must match.
 
-The canonical 0.5 interface is contact- and room-based, but a deprecated
+The canonical interface is contact- and room-based, but a deprecated
 compatibility layer keeps already-running sessions usable: old `--project`
 selects a same-named room for alias resolution, old `--as/--from` values are
 validated against that room alias, and the legacy register/send/receive forms

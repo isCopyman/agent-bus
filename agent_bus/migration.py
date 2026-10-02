@@ -26,7 +26,7 @@ def cmd_import_legacy(target, args):
                                  "legacy_imports", "contact_title_history", "migration_reports"))
     if occupied:
         return {"ok": False, "error": "target-not-empty",
-                "detail": "import-legacy requires an empty schema-4 database"}
+                "detail": "import-legacy requires an empty schema-5 database"}
     source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
     source.row_factory = sqlite3.Row
     try:

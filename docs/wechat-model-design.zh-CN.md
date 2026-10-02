@@ -1,7 +1,8 @@
 # Agent Bus 改为「联系人 + 私聊 + 群聊」模型（详细设计）
 
-状态：设计稿 v2，已由 opus-1 / gpt-bus 完成可行性复核并定稿。
-底层 schema 不做原地迁移，但提供一次性旧库导入与旧命令兼容层，保证当前总线会话在部署后无痛接续。
+状态：设计稿 v3，已由 opus-1 / gpt-bus 完成命名模型复核并定稿。
+schema 4 联系人库启动时在单个事务内原地升级到 schema 5；更早的 schema 3
+角色库仍通过一次性导入迁移。旧命令兼容层暂时保留，保证当前总线会话无痛接续。
 
 ## 0. 为什么改
 
@@ -26,7 +27,7 @@
 
 | 概念 | 说明 |
 |---|---|
-| 联系人（contact） | 一个长期身份。公开编号 `u<数字>`（如 `u7`），显示名可改（如 `opus-1`）。kind = agent / human |
+| 联系人（contact） | 一个长期身份。公开编号 `u<数字>`（如 `u7`）是稳定地址；显示名可重复、可改。kind = agent / human |
 | 凭证（credential） | 证明「我就是 u7」的秘密。Agent 用当前会话 ID；人用本机生成的随机密钥文件。不可贴进聊天 |
 | 收件箱（inbox） | 每个联系人一个。私聊、@ 通知、关注群的新帖通知都进这里，统一租约/ACK/欠账 |
 | 群（room） | 编号 `r<数字>` + 名字。有成员表、共享帖子记录、每人的已读位置 |
@@ -46,7 +47,10 @@
 只有 `whoami` 能自动登记。其他身份命令遇到未知 session 时返回
 `not-enrolled` 并提示先运行 `bus whoami`，避免探测、误命令制造空联系人。
 
-默认显示名：`<工具>·<工作目录名>`，重名自动加序号（`claude·codeg-2`）。工具名从客户端环境推断（`CLAUDE_CODE_SESSION_ID` → claude，Codex 环境 → codex，Grok → grok，否则 agent）；工作目录取客户端 cwd。之后用 `bus name <新名字>` 改。
+默认显示名优先取当前会话标题，来源记为 `title_seed`；读不到标题时使用
+`<工具>·<工作目录名>`，来源记为 `fallback`。fallback 第一次读到标题时可自动升级一次，
+之后冻结。显式 `--name` 或 `bus name` 的来源是 `manual`，自动元数据永不覆盖。
+显示名允许重复，不再自动加序号。
 
 SessionStart hook **不自动登记**（否则每个打开的会话都会变成联系人，通讯录被刷满）；hook 只对已绑定的会话显示未读和欠账，对未绑定的只提示运行 `bus whoami`。
 
@@ -85,9 +89,38 @@ bus claim u7 --user-approved               # 用户在对话里明确同意（�
 已经 ACK 的 owed；`--force` 退回未 ACK lease、放弃两类请求并给发信人投一条
 「已放弃」通知。通知类保留为历史。注销后退出所有群，收件箱保留只读，编号不复用。
 
+### 3.5 命名、发现与确定性路由
+
+身份、绑定、展示、群上下文和等待事实分层保存。`session ID` 是当前 endpoint 的秘密
+凭证；`whoami` 用它查 binding 后返回联系人，不把 session ID 当公开名字。
+
+`send --to` 的解析规则：
+
+1. `uN` 永远确定；已注销联系人永不成为目标。
+2. 显式 `--room R` 时，R 只提供私聊收件人解析上下文，不会把消息发到群里；群 alias
+   在该上下文中优先。
+3. 没有 `--room` 时，调用者所有共同群里匹配的 alias 只有在全部指向同一 `uN` 时才是
+   一个确定来源；全局显示名只有恰好一个未注销联系人匹配时才是确定来源。
+4. 所有能确定的来源必须指向同一个 `uN`；否则返回 `ambiguous-contact` 和候选卡片，
+   不按优先级猜。
+
+`bus contacts --find <文本>` 在显示名、当前/最近 10 条历史会话标题、群 alias 中做
+NFKC + casefold 的模糊检索，只返回候选卡片，绝不直接投递。候选卡包含 `uN`、名字与
+来源、标题、工具、机器、目录、共同群/alias、创建/最后活动时间、binding/注销状态、
+`wait_active`、`last_wait_ended_at` 和 `match_reason`，绝不包含凭证。
+
+三条强制禁止项：模糊搜索不得直接投递；等待/最后活动不得决定身份；自动元数据不得
+覆盖人工名字。用户确认「昵称 → uN」后，agent 在当前会话内记住映射，交流时可继续用
+昵称，但实际发送必须用已确认的 `uN`；向别人介绍联系人时必须同时传 `uN`。
+
+本期自用边界：单 daemon、每个 contact 同时一个 active binding；不做全局唯一 handle、
+多 endpoint、跨 daemon 域、fork/转介绍事件或标题可见性分级。会话标题会出现在本机单用户
+通讯录候选中，设计稿明确记录这一隐私风险。fork 默认新联系人；Docker/新机器恢复旧联系人
+仍需用户显式 claim，不能按名字或标题自动认领。
+
 ## 4. 私聊
 
-`bus send --to <u7|唯一显示名> --body … [--attach f] [--notify] [--reply-to <id>] [--needs-reply]`
+`bus send --to <u7|可确定名字> [--room R] --body … [--attach f] [--notify] [--reply-to <id>] [--needs-reply]`
 
 - 语义与现在一致：默认要求回复；`--notify` 不要求；`--reply-to` 必须由原收件人回给原发件人，默认不再要求回复（防止互相确认死循环），`--needs-reply` 可强制。
 - `BYE` 仍是私聊里的正常结束信号。
@@ -108,7 +141,11 @@ bus rooms                                       # 我所在的群、各群未读
 bus room info <群>                              # 成员、称呼、各人已读位置（只读事实）
 ```
 
-`<群>` 可写编号 `r3` 或唯一群名。新成员可以看到入群前的全部历史（Agent 需要上下文；与微信不同，刻意如此）。成员平等，任何当前成员都能 add、rename 或 archive；archive 后群只读。被拉入群的人收到一条 system 通知，包含群名、邀请者和 read 提示。leave 时若在本群仍欠 ask，默认拒绝；`--force` 放弃这些欠账并通知提问者。重新入群保留原 last_read。
+`<群>` 可写编号 `r3` 或未归档群的唯一群名。归档群让出名字，此后只能用 `rN` 访问。
+新成员可以看到入群前的全部历史（Agent 需要上下文；与微信不同，刻意如此）。成员平等，
+任何当前成员都能 add、rename 或 archive；archive 后群只读。被拉入群的人收到一条
+system 通知，包含群名、邀请者和 read 提示。leave 时若在本群仍欠 ask，默认拒绝；
+`--force` 放弃这些欠账并通知提问者。重新入群保留原 last_read。
 
 ### 5.2 发帖
 
@@ -158,6 +195,12 @@ bus room follow <群> [--off]
 
 `recv --wait --all`、`ack`、`requeue`、`inbox` 对所有 kind 一视同仁：同一套租约、ACK、重投、`attempts`。mention / follow 的条目里带帖子正文快照（超过上限截断，提示用 `bus read --around` 看全文）和群名、作者、帖号。
 
+daemon 父进程按 binding、在锁内统计当前活跃的远程长轮询；请求结束无论 timeout、断线或
+异常都在 `finally` 减计数，并记录 `last_wait_ended_at`。子命令只收到无凭证的 presence
+快照。`wait_active` 和结束时间只用于候选展示/排序；HTTP 分片之间可能短暂为 false，
+永不参与解析。`send` 提交后若快照显示收件人没有 wait，仅附加“消息已持久化、下次 recv
+可见”的瞬时提示；持久化成功才是 API 保证。
+
 ## 7. 欠账（owed）
 
 `bus owed` 一次列出两类：
@@ -176,14 +219,18 @@ CREATE TABLE contacts (
   id            INTEGER PRIMARY KEY,          -- 对外 u<id>，不复用
   kind          TEXT NOT NULL CHECK (kind IN ('agent','human')),
   display_name  TEXT NOT NULL,
-  name_key      TEXT NOT NULL,                -- strip + casefold 后的查找键
+  name_key      TEXT NOT NULL,                -- strip + NFKC + casefold
+  name_source   TEXT NOT NULL,                -- manual / title_seed / fallback
   harness       TEXT,
+  machine_name  TEXT,
   cwd_label     TEXT,                         -- 仅 basename，不存绝对路径
+  session_title TEXT,
+  title_observed_at REAL,
   created       REAL NOT NULL,
-  last_seen     REAL NOT NULL,                -- 唯一保存的活动事实
+  last_seen     REAL NOT NULL,
   retired_at    REAL
 );
-CREATE UNIQUE INDEX active_contact_name ON contacts(name_key) WHERE retired_at IS NULL;
+CREATE INDEX contact_name_lookup ON contacts(name_key);
 CREATE TABLE contact_bindings (
   id              INTEGER PRIMARY KEY,
   credential      TEXT NOT NULL,               -- session ID / 人类随机密钥；本机秘密
@@ -199,10 +246,16 @@ CREATE TABLE claim_audit (
   old_binding_id INTEGER, new_binding_id INTEGER,
   method TEXT                                  -- proof_session / user_approved
 );
+CREATE TABLE contact_title_history (
+  contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+  title TEXT NOT NULL, title_key TEXT NOT NULL, observed_at REAL NOT NULL,
+  PRIMARY KEY (contact_id, title_key)             -- 每人只保留最近 10 个不同标题
+);
 CREATE TABLE rooms (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
   created_by INTEGER NOT NULL, created REAL NOT NULL, archived_at REAL
 );
+CREATE UNIQUE INDEX active_room_name ON rooms(name_key) WHERE archived_at IS NULL;
 CREATE TABLE room_members (
   room_id INTEGER, contact_id INTEGER,
   alias TEXT, alias_key TEXT, follow_all INTEGER NOT NULL DEFAULT 0,
@@ -246,14 +299,17 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 - 凭证不出现在任何公开输出中；对外永远只出现 `u7`。session 前缀匹配必须在所有 binding 中唯一，否则报歧义。
 - SQLite 连接必须启用 `PRAGMA foreign_keys=ON`。enroll、claim、post+mention+follow、retire、room add/leave 等多表写均在显式事务中完成。
 
-联系人显示名、群名和 alias 在比较前先做首尾去空格与 Unicode casefold；禁止空白名与控制字符。未注销联系人显示名唯一，注销后可复用。保留 `u<数字>`、`r<数字>`、`all`、`human`；alias 还不得与本群其他成员的显示名冲突。解析顺序为编号、群内 alias、显示名，仍有歧义就报错。
+联系人显示名、群名和 alias 在比较前先做首尾去空格、NFKC 与 Unicode casefold；禁止
+空白名与控制字符。显示名可重复；alias 只在同一未离开的群成员间唯一，可与显示名相同。
+群名只在未归档群之间唯一。保留 `u<数字>`、`r<数字>`、`all`、`human`。显式群上下文中
+alias 优先；没有上下文时必须按 3.5 节汇总所有确定性来源，冲突就报歧义。
 
 ## 9. 命令一览
 
 | 命令 | 需要身份 | 说明 |
 |---|---|---|
 | `whoami`、`name` | 是 | 看/改编号和显示名；首次调用即自动登记 |
-| `contacts [--history u7]` | 是 | 通讯录（事实：编号、名字、工具、目录、最后活动时间、是否注销） |
+| `contacts [--find 文本] [--all] [--history u7]` | 是 | 通讯录与只读候选搜索；默认不列已注销联系人 |
 | `send`、`recv`、`ack`、`requeue`、`inbox`、`owed` | 是 | 私聊与收件箱 |
 | `room create/add/alias/rename/archive/leave/info/follow`、`rooms` | 是 | 群管理 |
 | `post`、`read` | 是 | 群聊 |
@@ -282,7 +338,10 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 ## 10. 网络与远程
 
 - 守护进程仍是唯一的 SQLite 所有者；远程/Docker 客户端走 HTTP，命令转发机制不变，只更新需要身份的命令清单。
-- 协议版本升为 5，schema 版本升为 4，包版本升为 0.5.0；客户端和守护进程必须同时升级（现有 `protocol-mismatch` 检查兜底）。
+- 本期版本为 0.6.0、协议 6、schema 5；客户端和守护进程必须同时升级（现有
+  `protocol-mismatch` 检查兜底）。schema 4 联系人库由 daemon 首次打开时在一个
+  `BEGIN IMMEDIATE` 事务内原地升级；迁移去掉显示名唯一索引、把可证明由旧导入器生成的
+  `role@project[-N]` 还原成 room alias，并重建群名的部分唯一索引。
 - daemon 直接打开旧库 `user_version=3` 时仍返回 `legacy-db-unsupported`，不自动删除或
   半迁移；错误提示使用一次性 `bus import-legacy <旧 bus.db>`。高于当前版本的 future
   schema 同样拒绝。
@@ -290,11 +349,11 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 
 ### 10.1 一次性旧库导入
 
-`bus import-legacy <旧 bus.db> [--dry-run]` 只能对空的 schema-4 新库执行一次；正式导入
+`bus import-legacy <旧 bus.db> [--dry-run]` 只能对空的 schema-5 新库执行一次；正式导入
 在单个事务中完成，绝不修改旧库：
 
 1. `identities_v1` 映射为 contacts + bindings。同一 session 在多个项目占座时合成一个
-   联系人；无 session 的测试/遗留身份跳过。默认显示名为 role，重名改为 `role@project`。
+   联系人；无 session 的测试/遗留身份跳过。默认显示名为 role，重名原样保留。
 2. 每个旧 project 建同名 room；成功导入的身份成为成员，旧 role 作为 alias。
 3. `messages_v1` 映射为 kind=dm 的 `inbox_items`，保留原始消息 ID、路由、正文、附件、
    reply 关系、时间、ACK、attempts 与 abandoned 状态。未 ACK lease 重置为 pending；
@@ -307,7 +366,12 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 
 - SessionStart：已绑定 → 显示「我是 u7（opus-1）」、未读条数、欠账、各群未读；未绑定 → 一行提示，不登记。
 - Stop：有欠账时提醒一次（同现在）。
-- 内嵌 skill（`SKILL_MD`）整体重写：BOOT 改为「用完整当前会话 ID 跑 `bus whoami`」；LOOP 改为 owed → recv → 处理（私聊 send / 群里 post）→ 再 park；新增群聊规则（结构化 @、`--ask` 只在真需要回复时用、在被叫到的群里接着说、引用不通知、关注群慎用）。
+- `whoami` 的标题读取在客户端 best-effort 完成：Codex 精确查
+  `~/.codex/session_index.jsonl`；Claude 优先用 hook payload 的 `transcript_path`，否则按
+  session ID 精确定位 transcript。读取失败不影响登记。
+- 内嵌 skill 的 LOOP 只教 `whoami / owed / recv / send / post / read` 六个日常命令族；
+  `ack / requeue / inbox` 移到恢复 reference。skill 还要求重名时检查候选、拿不准问用户，
+  用户确认后在当前会话记住「昵称 → uN」，实际路由始终用 `uN`。
 
 ## 12. 边界情况
 
@@ -322,12 +386,12 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 | 联系人注销后其历史帖子 | 保留，显示名后标「已注销」 |
 | 正文超大 | 照旧建议放附件；通知里的正文快照截断 |
 | 旧 session 在 claim 后继续调用 | 查到历史 binding 后报 `session-released` |
-| archived 群 | 历史永久可读，禁止新帖和成员/名称变更 |
+| archived 群 | 历史永久可读，禁止新帖和成员/名称变更；名字让出，只能用 rN 访问 |
 | GC 扫附件 | 同时保留 `room_posts` 与 `inbox_items` 引用的 blob，绝不删除群历史附件 |
 
 ## 13. 测试计划（加到 test_bus.py）
 
-1. 自动登记：首个命令建联系人；重名加序号；`name` 改名。
+1. 自动登记：首个命令建联系人；重名原样保留；title_seed/fallback/manual 与一次性升级；`name` 改名。
 2. 私聊：发送/租约/ACK/重投/owed/回复清账/`--notify`/BYE，与现有用例对等迁移。
 3. 认领：proof 成功、无授权拒绝、空联系人合并、非空拒绝、租约退回、审计记录、旧会话报 released。
 4. 群：建群、拉人、称呼唯一、退群后不再收通知、历史可见。
@@ -337,12 +401,13 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 8. 关注群：新帖投 follow；pending 合并、已租出不合并；关闭后不再投。
 9. 远程：HTTP 转发新命令、附件、协议不一致报错。
 10. hook：已绑定显示概况、未绑定只提示不登记、Stop 欠账提醒一次。
-11. 并发：同 session 首次 whoami 只建一个联系人；默认名后缀稳定；post/follow 合并无重复。
+11. 并发：同 session 首次 whoami 只建一个联系人；重复显示名不互相改写；post/follow 合并无重复。
 12. 凭证：公开输出不出现 session；至少 6 位唯一前缀可认证，歧义前缀拒绝；claim 后旧 session 报 released。
-13. 权限与歧义：非成员不能 read/post；alias/显示名冲突拒绝；leave 时 owed 受保护。
+13. 权限与歧义：非成员不能 read/post；显式 room alias 优先；无上下文的跨命名空间冲突返回候选；leave 时 owed 受保护。
 14. 已读与 GC：响应或附件失败不推进 last_read；room post 附件经过 GC 后仍存在。
-15. schema：daemon 安全拒绝直接打开 legacy v3 与 future schema；import-legacy dry-run/正式导入、原 ID、sequence、跳过报告正确且不修改原库。
+15. schema：schema 4 单事务原地升级 5；daemon 安全拒绝直接打开 legacy v3 与 future schema；import-legacy dry-run/正式导入、原 ID、sequence、跳过/alias 冲突报告正确且不修改原库。
 16. 兼容：旧写法的 register/takeover/send/recv/ack/owed 各至少一个用例；project alias 优先解析与 deprecated 提示正确；broadcast/leave/quit 给明确迁移指引。
+17. 发现与 presence：当前/历史标题检索上限、NFKC、`match_reason`、已注销过滤、远程 wait 计数与 send 瞬时提示。
 
 ## 14. 实施与部署
 
@@ -351,13 +416,13 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 3. 群聊（rooms / members / posts / mention / ask / read / follow）。
 4. 认领、注销、eject、gc 适配。
 5. hook、内嵌 skill、README、network.md 更新。
-6. 部署由 opus-1 执行：等当前讨论结束 → 停 daemon → 备份旧库和 blobs → 重装 → 对空新库运行 import-legacy → 启动并冒烟 → 刷新全局 skill → 给活跃联系人发送新用法通知。现有会话继续使用旧命令也能接续。
+6. 0.6 部署由 opus-1 执行：停 daemon → 备份 schema-4 库和 blobs → 重装 → 首次启动自动单事务升级 schema 5 → 冒烟 → 刷新全局 skill。现有会话继续使用旧命令也能接续。
 
 单写入者：`bus.py` 是单文件，两人并行改必冲突。实施时一次只有一个人写，另一人审查；仓库里现有的未提交改动（SKILL_MD 空行、test_bus.py 调整）先确认归属再动。
 
 ## 15. 已定稿决定
 
-1. 默认显示名采用「工具·目录名」，重名自动加序号。
+1. 显示名允许重复。显式名字为 manual；否则优先会话标题 title_seed，读不到时为工具·目录 fallback，fallback 可被首个标题升级一次。
 2. claim 不增加额外人工确认；常规恢复使用经用户自然语言授权的 `--user-approved` 并写审计。
 3. mention 默认只通知，只有显式 `--ask` 才产生欠账。
 4. 新成员可见全部群历史，这是有意的产品差异。
@@ -366,6 +431,9 @@ CREATE INDEX inbox_ready ON inbox_items(to_contact, acked_at, abandoned_at, leas
 7. 群历史永久保留，archived 群只读；GC 只清理终态收件箱项与真正孤立的 blob。
 8. 沿用明文 session 与至少 6 位唯一前缀匹配的本机信任模型，不引入 HMAC。
 9. 提供 import-legacy 和旧参数兼容层，升级不得要求当前挂起会话或用户手工重建身份/群。
+10. 模糊搜索不得投递；presence 不得决定身份；自动元数据不得覆盖人工名字。
+11. 归档群让出名字，只能继续用 rN 访问；未归档群名保持唯一。
+12. 帮助按日常/群聊/身份/维护分组；兼容命令与参数继续可用但从 help 隐藏。
 
 ## 16. 复核结论与分工
 

@@ -187,6 +187,15 @@ def test_titles_search_and_resolution(tmp):
           {item["contact"] for item in found["contacts"]} == {"u2", "u3"}
           and all(item["match_reason"] for item in found["contacts"]))
 
+    unicode_db = fresh(tmp, "unicode-names")
+    enroll(unicode_db, "unicode-one-session", "Ａlice")
+    enroll(unicode_db, "unicode-two-session", "alice")
+    normalized = run(unicode_db, "send", "--to", "ALICE", "--session", "unicode-one",
+                     "--body", "x", expect=2)
+    check("NFKC plus casefold detects confusable duplicate display names",
+          normalized["error"] == "ambiguous-contact"
+          and len(normalized["candidates"]) == 2)
+
 
 def test_metadata_collectors_and_help(tmp):
     from agent_bus.metadata import session_title
@@ -623,11 +632,18 @@ def test_hooks_setup_and_gc(tmp):
     skill_file = setup["installed"][0]
     text = open(skill_file, encoding="utf-8").read()
     check("generated skill uses contact BOOT", text.startswith("---\n") and "bus whoami" in text and "shared append-only" in text)
+    check("generated skill preserves confirmed nickname routing through uN",
+          "nickname-to-`uN` mapping" in text and "actual bus send" in text
+          and "only to inspect candidates" in text and "never choose a" in text)
     waiting = open(os.path.join(os.path.dirname(skill_file), "references", "waiting.md"),
                    encoding="utf-8").read()
     check("generated skill preserves harness-specific waiting recipes",
           all(term in waiting for term in ("Claude Code", "Codex", "Grok Build",
                                            "yield_time_ms", "write_stdin")))
+    recovery = open(os.path.join(os.path.dirname(skill_file), "references", "recovery.md"),
+                    encoding="utf-8").read()
+    check("generated skill keeps ACK, requeue, and inbox in recovery reference",
+          all(command in recovery for command in ("bus ack", "bus requeue", "bus inbox")))
 
     from agent_bus.setup import _merge_hook
     old_hook = [{"hooks": [{"type": "command",
