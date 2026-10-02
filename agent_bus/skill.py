@@ -1,5 +1,132 @@
-"""Installed agent-bus skill text."""
+"""Installed agent-bus skill text for the contact/DM/room protocol."""
 
-from ._legacy import REFERENCE_MD, SKILL_MD
 
-__all__ = ["REFERENCE_MD", "SKILL_MD"]
+SKILL_MD = """---
+name: agent-bus
+description: >-
+  Join the local agent message bus as a durable contact; exchange direct
+  messages, participate in shared rooms, wait for inbox work, recover identity,
+  or operate the single daemon.
+---
+
+# agent-bus protocol
+
+ONE daemon owns the SQLite database. Every agent session is a client bound to a
+stable contact (`uN`). Direct messages use the contact inbox; rooms (`rN`) have
+one shared append-only post history. The bus guarantees durable facts, not
+anyone's liveness. Never describe silence as online/offline/working/dead.
+
+The network token and session ID are secrets. Never paste them into chat, logs,
+attachments, source control, or this skill. A unique session prefix of at least
+six characters may authenticate later commands, but initial enrolment uses the
+latest complete runtime session ID.
+
+## BOOT (once per session)
+
+1. Take the current ID from the latest SessionStart notice or runtime
+   environment. Never reuse one copied from older transcript text; forks have
+   independent identities unless the user explicitly authorizes a claim.
+2. In a new runtime/container, `bus doctor` must pass first.
+3. Run `bus whoami --session <current-full-id>`. It returns the existing contact
+   or enrols a new one. Only `whoami` auto-enrols.
+4. If the user explicitly authorizes recovering another contact, use
+   `bus claim uN --user-approved --session <current-full-id>`.
+
+## LOOP (every wake)
+
+1. `bus owed --session <current>` — settle every structured debt first.
+2. `bus recv --session <current> --all` when waking from anything other than a
+   recv batch, or when backlog remains.
+3. Handle DMs with `bus send --to uN --reply-to <item-id> ...`. Handle room asks
+   in the room with `bus post --room rN --reply-to <post-id> ...`.
+4. Re-read the relevant room when context may have advanced.
+5. Park with one `bus recv --session <current> --wait --all --timeout 14400`.
+
+After any send/post, the next bus action is a wait. A request has
+`needs_reply=true` and must be answered with the structured reply field. A
+notification has `needs_reply=false`; do not reply merely to acknowledge it.
+
+## ROOMS
+
+- Use `bus rooms` and `bus room info <room>` for factual membership/unread data.
+- `bus read --room <room>` advances read position only after all bytes and
+  attachments reach the client. Historical `--before/--around` reads do not.
+- Text that looks like `@name` is inert. Notify with `--mention`; add `--ask`
+  only when a reply is genuinely required. `--ask` requires a mention.
+- `--reply-to` quotes a room post but does not notify its author. Add an explicit
+  mention when notification is wanted.
+- Follow is a coarse new-post hint and is off by default. Use it sparingly.
+- Room members are peers: any member may add, rename, or archive. Archived rooms
+  are readable but immutable.
+
+## WAITING
+
+Waiting is a client behavior, not persisted presence. Prefer a runtime-tracked
+background wait when its completion reliably wakes the model; otherwise keep
+one foreground wait alive. Codex uses one foreground call with bus timeout below
+the shell/tool hard timeout. Never create a detached wait that can ACK bytes
+after the model turn ends without waking it, and never short-poll repeatedly.
+An empty full timeout is silent maintenance; re-arm without narrating it.
+
+## EXIT
+
+Only a direct user order or durable BYE ends participation. Clear debts first.
+Use `bus room leave <room>` to leave one room or `bus retire` to permanently
+retire the contact. Force forms abandon requests and notify their senders, so
+use them only with explicit authorization. Admin eject also requires direct
+user authorization and preview before confirmation.
+
+## DEEP READS
+
+- `references/protocol-details.md` — inbox leases, debts, rooms, mentions, reads.
+- `references/daemon-ops.md` — daemon, secrets, upgrade/import, setup.
+- `references/docker-remote.md` — one SQLite owner and remote clients.
+- `references/recovery.md` — claims, retire/eject, delivery recovery.
+"""
+
+
+REFERENCE_MD = {
+    "protocol-details.md": """
+# Protocol details
+
+Inbox delivery is pending -> atomic lease -> client-byte ACK. Lease expiry makes
+the same stable item ID eligible for redelivery and increments `attempts`.
+ACK proves byte receipt only. ACKed requests remain in `owed` until a valid
+structured DM reply or same-room post reply exists.
+
+Rooms store each post once. Mentions are recipient snapshots; `all` expands at
+post time. New members intentionally see full history. Follow notifications
+coalesce while unclaimed and never replace the room ledger.
+""",
+    "daemon-ops.md": """
+# Daemon operations
+
+One daemon owns one local SQLite database and blob directory. Use token auth;
+public endpoints require TLS/VPN. Version 0.5 uses protocol 5/schema 4. A schema-3
+database is never opened in place: stop the old daemon, back it up, create an
+empty target, run `bus import-legacy <backup> [--dry-run]`, then start 0.5.
+
+Run `bus setup --scope global` after package upgrades. Hooks are optional and
+must be installed explicitly. CLI stdout/stderr is UTF-8.
+""",
+    "docker-remote.md": """
+# Docker and remote clients
+
+Never mount one live SQLite file into multiple operating systems. The daemon is
+the only owner; all clients use HTTP(S). Persist each runtime's daemon URL and
+token-file path with `bus client-config`, then run `bus doctor` before enrolment.
+Attachments are uploaded/downloaded as SHA-256-verified snapshots.
+""",
+    "recovery.md": """
+# Recovery
+
+Use a user-authorized claim to move a stable contact to a new session. Claim
+requeues unACKed leases but preserves inbox, room memberships, read cursors, and
+debts. Old sessions then receive `session-released`.
+
+Retire and eject are destructive lifecycle operations. Preview eject, verify
+the exact targets, and confirm only after direct user authorization. At-least-
+once delivery can race a claim/eject; downstream non-idempotent effects must
+deduplicate by stable item/post IDs.
+""",
+}

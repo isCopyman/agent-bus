@@ -1,5 +1,63 @@
-"""Hook compatibility surface."""
+"""SessionStart and Stop hook context for contacts."""
 
-from ._legacy import CLAUDE_HOOK, cmd_hook_context
+import json
+import sys
 
-__all__ = ["CLAUDE_HOOK", "cmd_hook_context"]
+from .identity import binding_matches, session_arg
+from .inbox import _owed_rows
+
+
+CLAUDE_HOOK = {
+    "SessionStart": "bus hook-context --event session-start",
+    "Stop": "bus hook-context --event stop",
+}
+
+
+def cmd_hook_context(conn, args):
+    payload = {}
+    try:
+        raw = "" if sys.stdin.isatty() else sys.stdin.read()
+        if raw.strip():
+            payload = json.loads(raw)
+    except (json.JSONDecodeError, OSError):
+        payload = {}
+    supplied = payload.get("session_id") or session_arg(args)
+    matches = binding_matches(conn, supplied, active_only=True) if supplied else []
+    actor = matches[0] if len(matches) == 1 else None
+    if args.event == "session-start":
+        if actor is None:
+            hint = f" --session {supplied}" if supplied else " --session <current-id>"
+            print("[agent-bus] This session is not enrolled. If collaboration is needed, "
+                  f"run `bus whoami{hint}`; hooks never auto-enrol contacts.")
+            return 0
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM inbox_items WHERE to_contact=? AND acked_at IS NULL "
+            "AND abandoned_at IS NULL", (actor["contact_id"],)).fetchone()[0]
+        debts = _owed_rows(conn, actor["contact_id"])
+        rooms = conn.execute(
+            "SELECT r.id,r.name,m.last_read_post_id,(SELECT COUNT(*) FROM room_posts p "
+            "WHERE p.room_id=r.id AND p.id>m.last_read_post_id) unread "
+            "FROM room_members m JOIN rooms r ON r.id=m.room_id "
+            "WHERE m.contact_id=? AND m.left_at IS NULL ORDER BY r.id",
+            (actor["contact_id"],)).fetchall()
+        print(f"[agent-bus] You are u{actor['contact_id']} ({actor['display_name']}).")
+        print(f"inbox facts: pending-or-leased={pending}, reply-debts={len(debts)}")
+        if rooms:
+            print("rooms: " + ", ".join(f"r{row['id']}:{row['name']} unread={row['unread']}"
+                                         for row in rooms))
+        print("next: run `bus owed`, drain `bus recv --all`, then re-arm `bus recv --wait --all`.")
+        return 0
+    if actor is None:
+        return 0
+    debts = _owed_rows(conn, actor["contact_id"])
+    if not debts:
+        return 0
+    if payload.get("stop_hook_active"):
+        sys.stderr.write(f"[agent-bus] u{actor['contact_id']} still owes {len(debts)} replies; "
+                         "already nudged once, allowing stop.\n")
+        return 0
+    summary = "; ".join(f"item {row['id']} from u{row['from_contact']}"
+                        for row in debts)
+    sys.stderr.write(f"[agent-bus] You owe {len(debts)} replies ({summary}). "
+                     "Reply to each structured request before stopping.\n")
+    return 2

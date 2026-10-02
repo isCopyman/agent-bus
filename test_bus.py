@@ -1,896 +1,493 @@
 #!/usr/bin/env python
-"""Regression tests for agent-bus. Stdlib only: python test_bus.py"""
+"""Regression tests for agent-bus 0.5. Stdlib only: python test_bus.py"""
+
 import json
-import importlib.util
 import os
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-import urllib.error
 import urllib.request
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUS = os.path.join(HERE, "bus.py")
-_SPEC = importlib.util.spec_from_file_location("agent_bus_module", BUS)
-BUS_MODULE = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(BUS_MODULE)
 PASSED = []
 
 
-def _arg(argv, flag, default=None):
-    return argv[argv.index(flag) + 1] if flag in argv else default
-
-
-def _test_session(argv):
-    project = _arg(argv, "--project", "default")
-    role = _arg(argv, "--as") or _arg(argv, "--from")
-    return f"{project}-{role}-session"
-
-
-def bus(db, *argv, auto_session=True, auto_ack=True):
-    argv = list(argv)
-    actor_commands = {"register", "send", "recv", "ack", "requeue",
-                      "inbox", "owed", "leave", "quit"}
-    command = next((a for a in argv if a in actor_commands), None)
-    if auto_session and command and "--session" not in argv:
-        argv += ["--session", _test_session(argv)]
-    env = os.environ.copy()
-    for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA", "BUS_CONFIG"):
-        env.pop(key, None)
-    env["BUS_SERVER_INTERNAL"] = "1"
-    env["BUS_DB"] = db
-    out = subprocess.run([sys.executable, BUS, *argv], env=env,
-                         capture_output=True, text=True)
-    assert out.returncode == 0, f"bus {argv} failed: {out.stderr}"
-    obj = json.loads(out.stdout)
-    deliveries = (obj.get("messages") if isinstance(obj.get("messages"), list)
-                  else [obj.get("msg")])
-    if auto_ack and command == "recv":
-        for msg in deliveries:
-            if not isinstance(msg, dict) or not msg.get("delivery", {}).get("ack_required"):
-                continue
-            delivery = msg["delivery"]
-            ack_argv = ["ack", str(msg["id"]), "--attempt",
-                        str(delivery["attempt"]), "--as", _arg(argv, "--as"),
-                        "--project", _arg(argv, "--project", "default"),
-                        "--session", _arg(argv, "--session", _test_session(argv))]
-            ack = bus(db, *ack_argv, auto_session=False, auto_ack=False)
-            assert ack["ok"], ack
-    return obj
-
-
-def bus_remote(env, *argv, auto_session=True):
-    argv = list(argv)
-    actor_commands = {"register", "send", "recv", "ack", "requeue",
-                      "inbox", "owed", "leave", "quit"}
-    command = next((a for a in argv if a in actor_commands), None)
-    if auto_session and command and "--session" not in argv:
-        argv += ["--session", _test_session(argv)]
-    out = subprocess.run([sys.executable, BUS, *argv], env=env,
-                         capture_output=True, text=True)
-    assert out.returncode == 0, f"remote bus {argv} failed: {out.stdout} {out.stderr}"
-    return json.loads(out.stdout)
-
-
-def check(name, cond):
-    assert cond, f"FAIL: {name}"
+def check(name, condition):
+    assert condition, f"FAIL: {name}"
     PASSED.append(name)
 
 
-def fresh_db(tmp, name):
-    return os.path.join(tmp, f"{name}.db")
-
-
-def test_register_ls_leave(tmp):
-    db = fresh_db(tmp, "t1")
-    bus(db, "register", "--as", "planner", "--project", "g1")
-    bus(db, "register", "--as", "coder", "--project", "g1")
-    ls = bus(db, "ls", "--project", "g1")
-    check("register: both seats listed without inferred liveness",
-          {i["role"] for i in ls["identities"]} == {"planner", "coder"}
-          and all("alive" not in i and "state" not in i and "waiting" not in i
-                  for i in ls["identities"]))
-    bus(db, "leave", "--as", "coder", "--project", "g1")
-    ls = bus(db, "ls", "--project", "g1")
-    coder = [i for i in ls["identities"] if i["role"] == "coder"][0]
-    check("leave: explicit fact with no runtime inference",
-          coder["explicitly_left"] and coder["last_activity_at"] is None)
-    r = bus(db, "register", "--as", "coder", "--project", "g1")  # same-session comeback
-    check("re-register after leave allowed", r["ok"])
-
-
-def test_name_validation(tmp):
-    db = fresh_db(tmp, "t0")
-    r = bus(db, "register", "--as", "a:b", "--project", "g")
-    check("colon in role rejected", r["ok"] is False and r["error"] == "bad-name")
-    r = bus(db, "register", "--as", "ok-role_2", "--project", "g")
-    check("kebab/underscore role accepted", r["ok"])
-
-
-def test_utf8_redirected_output(tmp):
-    db = fresh_db(tmp, "t0-utf8")
-    bus(db, "register", "--as", "sender", "--project", "utf8")
-    bus(db, "register", "--as", "receiver", "--project", "utf8")
-    body = "中文消息：前台等待与批量收件"
-    bus(db, "send", "--to", "receiver", "--from", "sender",
-        "--project", "utf8", "--body", body, "--notify")
+def clean_env():
     env = os.environ.copy()
-    for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA",
-                "BUS_CONFIG", "PYTHONUTF8", "PYTHONIOENCODING"):
+    for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA", "BUS_CONFIG",
+                "BUS_PROJECT", "BUS_ROLE", "BUS_SESSION", "CODEX_SESSION_ID",
+                "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "GROK_SESSION_ID"):
         env.pop(key, None)
-    env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": db})
-    received = subprocess.run(
-        [sys.executable, BUS, "recv", "--as", "receiver", "--project", "utf8",
-         "--session", "utf8-receiver-session"],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    decoded = received.stdout.decode("utf-8")
-    check("redirected Chinese CLI output is valid UTF-8",
-          received.returncode == 0 and json.loads(decoded)["msg"]["body"] == body)
+    return env
 
 
-def test_collision_guard(tmp):
-    db = fresh_db(tmp, "t2")
-    bus(db, "register", "--as", "coder", "--project", "g")
-    r = bus(db, "register", "--as", "coder", "--project", "g",
-            "--session", "another-session")
-    check("different-session collision refused",
-          r["ok"] is False and r["error"] == "role-taken")
-    r = bus(db, "register", "--as", "coder", "--project", "g", "--takeover",
-            "--session", "another-session")
-    check("takeover seizes", r["ok"] and r.get("takeover"))
-    r = bus(db, "--ttl", "0", "register", "--as", "coder", "--project", "g",
-            "--session", "third-session")
-    check("stale identity stays locked",
-          r["ok"] is False and r["error"] == "role-taken")
-
-
-def test_concurrent_register_guard(tmp):
-    db = fresh_db(tmp, "t2-race")
-    barrier = threading.Barrier(3)
-    results = []
-
-    def register(role):
-        env = os.environ.copy()
-        env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": db})
-        for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA"):
-            env.pop(key, None)
-        barrier.wait()
-        out = subprocess.run(
-            [sys.executable, BUS, "register", "--as", role, "--project", "race",
-             "--session", "shared-session-abcdef"],
-            env=env, capture_output=True, text=True)
-        results.append(json.loads(out.stdout))
-
-    threads = [threading.Thread(target=register, args=(role,))
-               for role in ("one", "two")]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join()
-    check("concurrent registration cannot bind one session to two roles",
-          sum(bool(result.get("ok")) for result in results) == 1
-          and any(result.get("error") == "session-in-use" for result in results))
-
-
-def test_session_auth_and_quit(tmp):
-    db = fresh_db(tmp, "ta")
-    missing = bus(db, "register", "--as", "coder", "--project", "g",
-                  auto_session=False)
-    check("register requires session", missing["error"] == "session-required")
-    bus(db, "register", "--as", "coder", "--project", "g",
-        "--session", "abcdef-full-session")
-    duplicate = bus(db, "register", "--as", "reviewer", "--project", "g",
-                    "--session", "abcdef")
-    check("one session cannot bind a second role",
-          duplicate["error"] == "session-in-use")
-    bad = bus(db, "inbox", "--as", "coder", "--project", "g",
-              "--session", "fedcba")
-    check("role operation rejects wrong session", bad["error"] == "session-mismatch")
-    good = bus(db, "inbox", "--as", "coder", "--project", "g",
-               "--session", "abcdef")
-    check("six-character session prefix accepted", good["ok"])
-    bus(db, "leave", "--as", "coder", "--project", "g", "--session", "abcdef")
-    hijack = bus(db, "register", "--as", "coder", "--project", "g",
-                 "--session", "999999-other-session")
-    check("offline seat stays bound", hijack["error"] == "role-taken")
-    resumed = bus(db, "register", "--as", "coder", "--project", "g",
-                  "--session", "abcdef")
-    check("same session resumes offline seat", resumed["ok"])
-    bus(db, "register", "--as", "lead", "--project", "g")
-    bus(db, "send", "--to", "coder", "--from", "lead", "--project", "g",
-        "--body", "answer me")
-    bus(db, "recv", "--as", "coder", "--project", "g", "--session", "abcdef")
-    blocked = bus(db, "quit", "--as", "coder", "--project", "g",
-                  "--session", "abcdef")
-    check("quit blocks on reply debt", blocked["error"] == "unresolved-requests")
-    forced = bus(db, "quit", "--as", "coder", "--project", "g", "--force",
-                 "--session", "abcdef")
-    check("forced quit releases seat and reports debt",
-          forced["quit"] and forced["release_effects"]["abandoned_debts"] == 1)
-    fresh = bus(db, "register", "--as", "coder", "--project", "g",
-                "--session", "123456-new-session")
-    check("quit makes role available to a new session", fresh["ok"])
-
-
-def test_admin_eject(tmp):
-    db = fresh_db(tmp, "te")
-    bus(db, "register", "--as", "lead", "--project", "g")
-    bus(db, "register", "--as", "worker", "--project", "g",
-        "--session", "aaaaaa-worker-session")
-    bus(db, "register", "--as", "reviewer", "--project", "h",
-        "--session", "cccccc-reviewer-session")
-    bus(db, "send", "--to", "worker", "--from", "lead", "--project", "g",
-        "--body", "request")
-    bus(db, "recv", "--as", "worker", "--project", "g", "--session", "aaaaaa")
-    bus(db, "send", "--to", "worker", "--from", "lead", "--project", "g",
-        "--body", "queued")
-    preview = bus(db, "eject", "--target", "g:aaaaaa", "--target", "h:cccccc")
-    check("eject defaults to preview",
-          preview["action"] == "preview" and len(preview["would_eject"]) == 2)
-    worker = next(i for i in preview["would_eject"] if i["role"] == "worker")
-    check("eject preview reports mailbox facts without liveness labels",
-          worker["pending"] == 1 and worker["owed"] == 1
-          and "state" not in worker and "alive" not in worker)
-    check("eject preview changes nothing",
-          {i["role"] for i in bus(db, "ls", "--all")["identities"]}
-          == {"lead", "worker", "reviewer"})
-    failed = bus(db, "eject", "--target", "g:aaaaaa",
-                 "--target", "h:missing", "--confirm")
-    check("invalid bulk eject is all-or-nothing",
-          failed["error"] == "target-resolution-failed"
-          and any(i["role"] == "worker" for i in bus(db, "ls", "--all")["identities"]))
-    done = bus(db, "eject", "--target", "g:aaaaaa",
-               "--target", "h:cccccc", "--confirm")
-    check("confirmed eject releases multiple project sessions",
-          done["action"] == "ejected" and done["count"] == 2)
-    check("eject leaves untargeted seats intact",
-          [i["role"] for i in bus(db, "ls", "--all")["identities"]] == ["lead"])
-
-
-def test_isolation(tmp):
-    db = fresh_db(tmp, "t3")
-    for proj in ("alpha", "review"):
-        bus(db, "register", "--as", "coder", "--project", proj)
-    bus(db, "register", "--as", "planner", "--project", "alpha")
-    bus(db, "send", "--to", "coder", "--from", "planner", "--project", "alpha",
-        "--body", "alpha-task")
-    r = bus(db, "recv", "--as", "coder", "--project", "review")
-    check("isolation: other group's coder sees nothing", r["msg"] is None)
-    r = bus(db, "recv", "--as", "coder", "--project", "alpha")
-    check("own group's coder receives", r["msg"]["body"] == "alpha-task")
-    # broadcast stays in-group
-    bus(db, "register", "--as", "reviewer", "--project", "review")
-    bus(db, "send", "--broadcast", "--from", "coder", "--project", "review",
-        "--body", "standup")
-    r = bus(db, "inbox", "--as", "planner", "--project", "alpha")
-    check("broadcast does not leak across groups", len(r["pending"]) == 0)
-    r = bus(db, "inbox", "--as", "reviewer", "--project", "review")
-    check("broadcast reaches own group", len(r["pending"]) == 1)
-    # explicit cross-group DM carries full addresses
-    bus(db, "send", "--to", "review:reviewer", "--from", "planner",
-        "--project", "alpha", "--body", "x-group")
-    bus(db, "recv", "--as", "reviewer", "--project", "review")  # standup first (FIFO)
-    r = bus(db, "recv", "--as", "reviewer", "--project", "review")
-    check("cross-group from is fully qualified", r["msg"]["from"] == "alpha:planner")
-    check("cross-group reply_hint fully qualified",
-          "--to alpha:planner" in r["msg"]["reply_hint"])
-
-
-def test_fifo_and_race(tmp):
-    db = fresh_db(tmp, "t4")
-    bus(db, "register", "--as", "a")
-    bus(db, "register", "--as", "b")
-    for i in (1, 2, 3):
-        bus(db, "send", "--to", "b", "--from", "a", "--body", f"m{i}",
-            "--notify")
-    r = bus(db, "recv", "--as", "b")
-    check("fifo order + pending_left", r["msg"]["body"] == "m1" and r["pending_left"] == 2)
-    # race: two concurrent waiters, one message -> exactly one winner
-    bus(db, "recv", "--as", "b")
-    bus(db, "recv", "--as", "b")  # drain
-    results = []
-
-    def waiter():
-        results.append(bus(db, "recv", "--as", "b", "--wait", "--timeout", "5"))
-
-    ts = [threading.Thread(target=waiter) for _ in range(2)]
-    [t.start() for t in ts]
-    time.sleep(0.6)
-    bus(db, "send", "--to", "b", "--from", "a", "--body", "only-one",
-        "--notify")
-    [t.join() for t in ts]
-    got = [r for r in results if r["msg"]]
-    check("claim race: exactly one winner", len(got) == 1)
-
-
-def test_reply_obligations(tmp):
-    db = fresh_db(tmp, "t5")
-    bus(db, "register", "--as", "p")
-    bus(db, "register", "--as", "c")
-    bus(db, "send", "--to", "c", "--from", "p", "--body", "request-1")
-    bus(db, "send", "--to", "c", "--from", "p", "--body", "fyi", "--notify")
-    r1 = bus(db, "recv", "--as", "c")
-    r2 = bus(db, "recv", "--as", "c")
-    check("request flagged", r1["msg"]["needs_reply"] is True)
-    check("notification flagged", r2["msg"]["needs_reply"] is False)
-    owed = bus(db, "owed", "--as", "c")
-    check("owed lists only the request",
-          [m["id"] for m in owed["owed"]] == [r1["msg"]["id"]])
-    bus(db, "register", "--as", "attacker")
-    forged = bus(db, "send", "--to", "p", "--from", "attacker",
-                 "--reply-to", str(r1["msg"]["id"]), "--body", "fake")
-    check("another role cannot forge a reply that clears debt",
-          not forged["ok"] and forged["error"] == "invalid-reply-route"
-          and [m["id"] for m in bus(db, "owed", "--as", "c")["owed"]]
-          == [r1["msg"]["id"]])
-    wrong_route = bus(db, "send", "--to", "attacker", "--from", "c",
-                      "--reply-to", str(r1["msg"]["id"]), "--body", "misrouted")
-    check("reply must route back to the original sender",
-          not wrong_route["ok"] and wrong_route["error"] == "invalid-reply-route")
-    bus(db, "send", "--to", "p", "--from", "c", "--reply-to", str(r1["msg"]["id"]),
-        "--body", "done")
-    check("reply clears debt", bus(db, "owed", "--as", "c")["owed"] == [])
-    rp = bus(db, "recv", "--as", "p")
-    check("reply itself is a notification", rp["msg"]["needs_reply"] is False
-          and rp["msg"]["in_reply_to"] == r1["msg"]["id"])
-
-
-def test_requeue(tmp):
-    db = fresh_db(tmp, "t6")
-    bus(db, "register", "--as", "x")
-    bus(db, "send", "--to", "x", "--from", "x", "--body", "crashy")
-    m = bus(db, "recv", "--as", "x", auto_ack=False)["msg"]
-    r = bus(db, "requeue", str(m["id"]), "--attempt",
-            str(m["delivery"]["attempt"]), "--as", "x")
-    check("requeue puts message back", r["ok"])
-    check("requeued message received again",
-          bus(db, "recv", "--as", "x")["msg"]["id"] == m["id"])
-
-
-def test_delivery_lease_and_redelivery(tmp):
-    db = fresh_db(tmp, "t6-lease")
-    bus(db, "register", "--as", "sender")
-    bus(db, "register", "--as", "receiver")
-    sent = bus(db, "send", "--to", "receiver", "--from", "sender",
-               "--body", "lease-me")["sent"][0]["msgid"]
-    first = bus(db, "recv", "--as", "receiver", "--delivery-lease", "1",
-                auto_ack=False)["msg"]
-    check("first delivery is leased and requires ACK",
-          first["id"] == sent and first["delivery"]["attempt"] == 1
-          and first["delivery"]["ack_required"])
-    immediate = bus(db, "recv", "--as", "receiver", auto_ack=False)
-    check("active delivery lease prevents a second claim", immediate["msg"] is None)
-    time.sleep(1.05)
-    second = bus(db, "recv", "--as", "receiver", "--delivery-lease", "1",
-                 auto_ack=False)["msg"]
-    check("expired lease redelivers same msgid with visible attempt",
-          second["id"] == sent and second["delivery"]["attempt"] == 2
-          and second["delivery"]["redelivered"])
-    stale = bus(db, "ack", str(sent), "--attempt", "1", "--as", "receiver")
-    check("stale delivery attempt cannot ACK a newer lease",
-          not stale["ok"] and stale["error"] == "stale-delivery-attempt")
-    stale_requeue = bus(db, "requeue", str(sent), "--attempt", "1",
-                        "--as", "receiver")
-    check("stale delivery attempt cannot release a newer lease",
-          not stale_requeue["ok"])
-    acked = bus(db, "ack", str(sent), "--attempt", "2", "--as", "receiver")
-    check("exact attempt ACK succeeds with byte-receipt semantics",
-          acked["ok"] and "model work is not implied" in acked["meaning"])
-    check("ACKed request remains visible as reply debt",
-          [m["id"] for m in bus(db, "owed", "--as", "receiver")["owed"]] == [sent])
-
-
-def test_batch_recv_and_owed_reminder(tmp):
-    db = fresh_db(tmp, "t6-batch")
-    bus(db, "register", "--as", "sender")
-    bus(db, "register", "--as", "receiver")
-    old = bus(db, "send", "--to", "receiver", "--from", "sender",
-              "--body", "old-request")["sent"][0]["msgid"]
-    bus(db, "recv", "--as", "receiver")
-    bus(db, "send", "--to", "receiver", "--from", "sender",
-        "--body", "new-fyi-1", "--notify")
-    bus(db, "send", "--to", "receiver", "--from", "sender",
-        "--body", "new-fyi-2", "--notify")
-    combined = bus(db, "recv", "--as", "receiver", "--all", "--wait",
-                   "--timeout", "0.2")
-    check("batch wait returns all unread mail together",
-          [m["body"] for m in combined["messages"]]
-          == ["new-fyi-1", "new-fyi-2"])
-    check("batch wait also exposes existing read-but-unanswered debt",
-          [m["id"] for m in combined["owed"]] == [old])
-    reminder = bus(db, "recv", "--as", "receiver", "--all", "--wait",
-                   "--timeout", "0.2")
-    check("wait returns immediately with owed reminder when inbox is empty",
-          reminder["messages"] == []
-          and [m["id"] for m in reminder["owed"]] == [old])
-
-
-def test_role_mailbox_survives_release(tmp):
-    db = fresh_db(tmp, "t6-mailbox")
-    bus(db, "register", "--as", "sender")
-    bus(db, "register", "--as", "worker", "--session", "aaaaaa-old-worker")
-    msgid = bus(db, "send", "--to", "worker", "--from", "sender",
-                "--body", "for-the-role")["sent"][0]["msgid"]
-    released = bus(db, "quit", "--as", "worker", "--session", "aaaaaa",
-                   "--force")
-    check("force release preserves unclaimed role mail",
-          released["release_effects"]["pending_preserved"] == 1)
-    bus(db, "register", "--as", "worker", "--session", "bbbbbb-new-worker")
-    inherited = bus(db, "recv", "--as", "worker", "--session", "bbbbbb")["msg"]
-    check("same-name successor inherits pending role mailbox",
-          inherited["id"] == msgid and inherited["body"] == "for-the-role")
-
-
-def test_attachments_snapshot(tmp):
-    db = fresh_db(tmp, "t7")
-    bus(db, "register", "--as", "s")
-    bus(db, "register", "--as", "r")
-    src = os.path.join(tmp, "doc.txt")
-    with open(src, "w") as f:
-        f.write("v1")
-    bus(db, "send", "--to", "r", "--from", "s", "--body", "see file", "--attach", src)
-    with open(src, "w") as f:
-        f.write("v2-mutated")
-    m = bus(db, "recv", "--as", "r")["msg"]
-    blob = m["attachments"][0]["file"]
-    check("attachment snapshot survives source mutation",
-          open(blob).read() == "v1")
-    check("attachment metadata present",
-          m["attachments"][0]["name"] == "doc.txt" and m["attachments"][0]["size"] == 2)
-
-
-def test_gc_keeps_debts(tmp):
-    db = fresh_db(tmp, "t8")
-    bus(db, "register", "--as", "p")
-    bus(db, "register", "--as", "c")
-    bus(db, "send", "--to", "c", "--from", "p", "--body", "unanswered-request")
-    bus(db, "send", "--to", "c", "--from", "p", "--body", "old-fyi", "--notify")
-    bus(db, "recv", "--as", "c")
-    bus(db, "recv", "--as", "c")  # both consumed, request unanswered
-    r = bus(db, "gc", "--days", "0")
-    check("gc prunes consumed notification", r["removed"]["messages"] == 1)
-    check("gc never prunes unanswered debts",
-          len(bus(db, "owed", "--as", "c")["owed"]) == 1)
-    check("gc never reclaims identity seats",
-          {i["role"] for i in bus(db, "ls")["identities"]} == {"p", "c"})
-
-
-def bus_hook(db, stdin_json, *argv):
-    env = os.environ.copy()
-    for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA", "BUS_CONFIG"):
-        env.pop(key, None)
+def run(db, *argv, expect=None):
+    env = clean_env()
     env["BUS_SERVER_INTERNAL"] = "1"
     env["BUS_DB"] = db
-    out = subprocess.run([sys.executable, BUS, "hook-context", *argv],
-                         input=json.dumps(stdin_json), capture_output=True, text=True,
-                         env=env)
-    return out.returncode, out.stdout, out.stderr
+    proc = subprocess.run([sys.executable, BUS, *map(str, argv)], env=env,
+                          capture_output=True, text=True, encoding="utf-8")
+    if expect is not None:
+        assert proc.returncode == expect, (argv, proc.returncode, proc.stdout, proc.stderr)
+    assert proc.stdout.strip(), (argv, proc.returncode, proc.stderr)
+    return json.loads(proc.stdout)
 
 
-def test_hook_context(tmp):
-    db = fresh_db(tmp, "th")
-    # unbound session-start: soft hint carrying the session id
-    rc, so, _ = bus_hook(db, {"session_id": "s11111"},
-                         "--event", "session-start", "--project", "g")
-    check("hook: unbound hint includes session id", rc == 0 and "--session s11111" in so)
-    # bind + create one debt and one unread
-    bus(db, "register", "--as", "coder", "--project", "g", "--session", "s11111")
-    bus(db, "register", "--as", "planner", "--project", "g")
-    bus(db, "send", "--to", "coder", "--from", "planner", "--project", "g",
-        "--body", "req")
-    bus(db, "recv", "--as", "coder", "--project", "g", "--session", "s11111")
-    bus(db, "send", "--to", "coder", "--from", "planner", "--project", "g",
-        "--body", "later")
-    rc, so, _ = bus_hook(db, {"session_id": "s11111", "source": "compact"},
-                         "--event", "session-start")
-    check("hook: bound snapshot shows state",
-          rc == 0 and "pending-or-leased=1" in so and "reply-debts=1" in so)
-    # stop gate: debt -> exit 2; anti-loop -> 0; cleared -> 0 silent
-    rc, so, se = bus_hook(db, {"session_id": "s11111"}, "--event", "stop")
-    check("hook: stop blocks on debt", rc == 2 and "owe" in se and so == "")
-    rc, _, _ = bus_hook(db, {"session_id": "s11111", "stop_hook_active": True},
-                        "--event", "stop")
-    check("hook: stop_hook_active allows (anti-loop)", rc == 0)
-    bus(db, "send", "--to", "planner", "--from", "coder", "--project", "g",
-        "--reply-to", "1", "--body", "done", "--session", "s11111")
-    rc, so, _ = bus_hook(db, {"session_id": "s11111"}, "--event", "stop")
-    check("hook: clean stop is silent exit 0", rc == 0 and so == "")
-    rc, _, _ = bus_hook(db, {"session_id": "nobody"}, "--event", "stop")
-    check("hook: non-participant never blocked", rc == 0)
+def ack(db, session, message, *legacy):
+    return run(db, "ack", message["id"], "--attempt", message["delivery"]["attempt"],
+               "--session", session, *legacy)
 
 
-def test_v0_migration(tmp):
-    db = fresh_db(tmp, "t9")
+def enroll(db, session, name):
+    return run(db, "whoami", "--session", session, "--name", name)
+
+
+def fresh(tmp, name):
+    return os.path.join(tmp, name + ".db")
+
+
+def test_identity_and_names(tmp):
+    db = fresh(tmp, "identity")
+    first = enroll(db, "aaaaaa-alice-session", "alice")
+    check("whoami enrols stable public contact", first["enrolled"] and first["contact"] == "u1")
+    again = run(db, "whoami", "--session", "aaaaaa")
+    check("unique session prefix resolves existing contact", not again["enrolled"] and again["contact"] == "u1")
+    missing = run(db, "send", "--to", "alice", "--body", "x",
+                  "--session", "zzzzzz-unknown", expect=2)
+    check("non-whoami command never auto-enrols", missing["error"] == "not-enrolled")
+    second = enroll(db, "bbbbbb-bob-session", "alice")
+    check("duplicate display name receives deterministic suffix", second["name"] == "alice-2")
+    renamed = run(db, "name", "bob", "--session", "bbbbbb")
+    check("contact can rename itself", renamed["name"] == "bob")
+    contacts = run(db, "contacts", "--session", "aaaaaa")
+    check("contacts lists factual public identities", [c["contact"] for c in contacts["contacts"]] == ["u1", "u2"])
     conn = sqlite3.connect(db)
+    credentials = [row[0] for row in conn.execute("SELECT credential FROM contact_bindings")]
+    conn.close()
+    check("local trust model stores full session for prefix matching",
+          credentials == ["aaaaaa-alice-session", "bbbbbb-bob-session"])
+
+
+def test_identity_concurrency_prefix_and_human(tmp):
+    db = fresh(tmp, "identity-edge")
+    run(db, "doctor")
+    env = clean_env()
+    env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": db})
+    command = [sys.executable, BUS, "whoami", "--session", "same00-full-session",
+               "--name", "same"]
+    processes = [subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) for _ in range(2)]
+    results = [process.communicate(timeout=10) for process in processes]
+    parsed = [json.loads(stdout) for stdout, _ in results]
+    check("concurrent whoami creates one stable contact",
+          all(process.returncode == 0 for process in processes)
+          and {item["contact"] for item in parsed} == {"u1"})
+
+    enroll(db, "shared-one-session", "one")
+    enroll(db, "shared-two-session", "two")
+    ambiguous = run(db, "whoami", "--session", "shared", expect=2)
+    check("ambiguous session prefix is rejected", ambiguous["error"] == "session-ambiguous")
+    run(db, "retire", "--session", "shared-one")
+    historical = run(db, "whoami", "--session", "shared", expect=2)
+    check("released bindings still participate in prefix ambiguity",
+          historical["error"] == "session-ambiguous")
+
+    human_db = fresh(tmp, "human")
+    human_credential = os.path.join(tmp, "human-credential")
+    human_env = clean_env()
+    human_env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": human_db,
+                      "BUS_HUMAN_CREDENTIAL": human_credential})
+    first = subprocess.run([sys.executable, BUS, "whoami", "--human", "--name", "person"],
+                           env=human_env, capture_output=True, text=True)
+    second = subprocess.run([sys.executable, BUS, "contacts"], env=human_env,
+                            capture_output=True, text=True)
+    first_json, second_json = json.loads(first.stdout), json.loads(second.stdout)
+    check("human credential persists without exposing it",
+          first.returncode == second.returncode == 0 and first_json["kind"] == "human"
+          and second_json["self"] == first_json["contact"]
+          and open(human_credential, encoding="utf-8").read().strip() not in first.stdout)
+
+
+def test_legacy_compatibility(tmp):
+    db = fresh(tmp, "legacy")
+    a = run(db, "register", "--as", "alice", "--project", "demo",
+            "--session", "aaaaaa-alice")
+    run(db, "register", "--as", "alice-dev", "--project", "dev",
+        "--session", "aaaaaa")
+    b = run(db, "register", "--as", "bob", "--project", "demo",
+            "--session", "bbbbbb-bob")
+    check("legacy register enrols and reports deprecation",
+          a["contact"] == "u1" and b["contact"] == "u2" and "deprecated" in a)
+    rooms = run(db, "rooms", "--session", "aaaaaa")
+    check("one contact may join multiple legacy projects", len(rooms["rooms"]) == 2)
+    sent = run(db, "send", "--to", "bob", "--from", "alice", "--project", "demo",
+               "--session", "aaaaaa", "--body", "legacy request")
+    received = run(db, "recv", "--as", "bob", "--project", "demo",
+                   "--session", "bbbbbb", "--all")
+    msg = received["messages"][0]
+    check("legacy send resolves room alias", sent["sent"][0]["msgid"] == msg["id"] and msg["from"] == "alice")
+    acked = ack(db, "bbbbbb", msg, "--as", "bob", "--project", "demo")
+    check("legacy ack remains functional", acked["ok"] and "deprecated" in acked)
+    debt = run(db, "owed", "--as", "bob", "--project", "demo", "--session", "bbbbbb")
+    check("legacy owed sees ACKed request", [item["id"] for item in debt["owed"]] == [msg["id"]])
+    run(db, "send", "--to", "alice", "--from", "bob", "--project", "demo",
+        "--session", "bbbbbb", "--reply-to", msg["id"], "--body", "done")
+    check("legacy structured reply clears debt",
+          run(db, "owed", "--session", "bbbbbb")["owed"] == [])
+    listing = run(db, "ls", "--project", "demo")
+    check("legacy ls maps to room roster without session", {x["role"] for x in listing["identities"]} == {"alice", "bob"})
+    broadcast = run(db, "send", "--broadcast", "--from", "alice", "--project", "demo",
+                    "--session", "aaaaaa", "--body", "x", expect=2)
+    check("legacy broadcast gives explicit room migration", broadcast["error"] == "broadcast-removed")
+    leaving = run(db, "leave", "--as", "alice", "--project", "demo",
+                  "--session", "aaaaaa", expect=2)
+    check("ambiguous legacy exit refuses with replacement", leaving["deprecated"].startswith("bus room leave"))
+
+    takeover_db = fresh(tmp, "legacy-takeover")
+    run(takeover_db, "register", "--as", "worker", "--project", "demo",
+        "--session", "oldold-session")
+    takeover = run(takeover_db, "register", "--as", "worker", "--project", "demo",
+                   "--session", "newnew-session", "--takeover")
+    check("legacy takeover maps to an audited contact claim",
+          takeover["contact"] == "u1"
+          and run(takeover_db, "whoami", "--session", "oldold", expect=2)["error"]
+          == "session-released")
+
+
+def test_delivery_and_debts(tmp):
+    db = fresh(tmp, "delivery")
+    enroll(db, "aaaaaa-sender", "sender")
+    enroll(db, "bbbbbb-receiver", "receiver")
+    sent = run(db, "send", "--to", "u2", "--session", "aaaaaa", "--body", "work")
+    first = run(db, "recv", "--session", "bbbbbb", "--delivery-lease", "1")["msg"]
+    blocked = run(db, "recv", "--session", "bbbbbb")["msg"]
+    check("active lease prevents double delivery", blocked is None)
+    time.sleep(1.05)
+    second = run(db, "recv", "--session", "bbbbbb")["msg"]
+    check("expired lease redelivers stable id with attempt", second["id"] == first["id"] and second["delivery"]["attempt"] == 2)
+    stale = run(db, "ack", first["id"], "--attempt", 1, "--session", "bbbbbb", expect=2)
+    check("stale delivery attempt cannot ACK", stale["error"] == "stale-or-unknown-delivery")
+    ack(db, "bbbbbb", second)
+    check("ACKed request becomes debt", len(run(db, "owed", "--session", "bbbbbb")["owed"]) == 1)
+    run(db, "send", "--to", "u1", "--session", "bbbbbb", "--reply-to",
+        sent["sent"][0]["msgid"], "--body", "result")
+    check("direct reply clears route-specific debt", run(db, "owed", "--session", "bbbbbb")["owed"] == [])
+
+
+def drain_and_ack(db, session):
+    batch = run(db, "recv", "--session", session, "--all")["messages"]
+    for message in batch:
+        ack(db, session, message)
+    return batch
+
+
+def test_rooms_mentions_reads_and_follow(tmp):
+    db = fresh(tmp, "rooms")
+    enroll(db, "aaaaaa-a", "alice")
+    enroll(db, "bbbbbb-b", "bob")
+    enroll(db, "cccccc-c", "carol")
+    created = run(db, "room", "create", "team", "--session", "aaaaaa", "--members", "u2,u3")
+    check("room create writes one shared room", created["room"] == "r1")
+    run(db, "room", "alias", "team", "bob-role", "--session", "bbbbbb")
+    run(db, "room", "follow", "team", "--session", "cccccc")
+    drain_and_ack(db, "bbbbbb")
+    drain_and_ack(db, "cccccc")
+    post = run(db, "post", "--room", "team", "--session", "aaaaaa",
+               "--body", "question", "--mention", "bob-role", "--ask")
+    check("structured mention resolves room alias", post["mentions"] == ["u2"] and post["ask"])
+    mention = drain_and_ack(db, "bbbbbb")[0]
+    check("mentioned member receives ask inbox item", mention["kind"] == "mention" and mention["post_id"] == 1)
+    check("ACKed room ask becomes independent debt", len(run(db, "owed", "--session", "bbbbbb")["owed"]) == 1)
+    unread = run(db, "read", "--room", "team", "--session", "bbbbbb")
+    check("read returns advance token without mutating cursor", unread["advance_to"] == 1)
+    before_mark = run(db, "rooms", "--session", "bbbbbb")["rooms"][0]["unread"]
+    run(db, "mark-read", "--room", "team", "--post", 1, "--session", "bbbbbb")
+    after_mark = run(db, "rooms", "--session", "bbbbbb")["rooms"][0]["unread"]
+    check("mark-read advances only after explicit byte receipt", before_mark == 1 and after_mark == 0)
+    run(db, "post", "--room", "team", "--session", "bbbbbb", "--body", "answer",
+        "--reply-to", 1)
+    check("same-room structured post reply clears ask", run(db, "owed", "--session", "bbbbbb")["owed"] == [])
+    run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", "news 1")
+    run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", "news 2")
+    carol_pending = run(db, "inbox", "--session", "cccccc")["pending"]
+    follows = [item for item in carol_pending if item["kind"] == "follow"]
+    check("unclaimed follow notifications coalesce structurally",
+          len(follows) == 1 and follows[0]["post_count"] >= 2)
+    ask_again = run(db, "post", "--room", "team", "--session", "aaaaaa",
+                    "--body", "second ask", "--mention", "u2", "--ask")
+    drain_and_ack(db, "bbbbbb")
+    refused = run(db, "room", "leave", "team", "--session", "bbbbbb", expect=2)
+    check("room leave protects unresolved asks", refused["error"] == "unresolved-room-asks")
+    forced = run(db, "room", "leave", "team", "--session", "bbbbbb", "--force")
+    check("forced room leave records abandonment", forced["left"] and forced["abandoned"] >= 1)
+    archived = run(db, "room", "archive", "team", "--session", "aaaaaa")
+    check("peer member may archive room", archived["archived"])
+    blocked = run(db, "post", "--room", "team", "--session", "aaaaaa",
+                  "--body", "late", expect=2)
+    check("archived room is read-only", blocked["error"] == "room-archived")
+
+
+def test_room_resolution_and_follow_edges(tmp):
+    db = fresh(tmp, "room-edges")
+    enroll(db, "aaaaaa-a", "alice")
+    enroll(db, "bbbbbb-b", "bob")
+    enroll(db, "cccccc-c", "carol")
+    enroll(db, "dddddd-d", "outsider")
+    run(db, "room", "create", "team", "--session", "aaaaaa", "--members", "u3")
+    drain_and_ack(db, "cccccc")
+    run(db, "room", "alias", "team", "bob", "--session", "aaaaaa")
+    conflict = run(db, "room", "add", "team", "u2", "--session", "aaaaaa", expect=2)
+    check("room add rejects display-name versus alias conflict",
+          conflict["error"] == "room-update-failed")
+    run(db, "room", "alias", "team", "lead", "--session", "aaaaaa")
+    run(db, "room", "add", "team", "u2", "--session", "aaaaaa")
+    drain_and_ack(db, "bbbbbb")
+
+    textual = run(db, "post", "--room", "team", "--session", "aaaaaa",
+                  "--body", "hello @bob")
+    check("textual at-name is inert", textual["mentions"] == []
+          and run(db, "inbox", "--session", "bbbbbb")["pending"] == [])
+    nonmember = run(db, "post", "--room", "team", "--session", "aaaaaa",
+                    "--body", "x", "--mention", "u4", expect=2)
+    check("mention rejects non-members", nonmember["error"] == "mention-not-member")
+    run(db, "post", "--room", "team", "--session", "bbbbbb", "--body", "quoted",
+        "--reply-to", textual["post"])
+    check("quoted room reply does not notify original author",
+          run(db, "inbox", "--session", "aaaaaa")["pending"] == [])
+
+    run(db, "room", "follow", "team", "--session", "cccccc")
+    first_post = run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", "one")
+    leased = run(db, "recv", "--session", "cccccc")["msg"]
+    run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", "two")
+    two_items = [item for item in run(db, "inbox", "--session", "cccccc")["pending"]
+                 if item["kind"] == "follow"]
+    check("leased follow is not mutated by a new post", len(two_items) == 2
+          and leased["post_id"] == first_post["post"])
+    merged = run(db, "requeue", leased["id"], "--attempt", leased["delivery"]["attempt"],
+                 "--session", "cccccc")
+    remaining = [item for item in run(db, "inbox", "--session", "cccccc")["pending"]
+                 if item["kind"] == "follow"]
+    check("requeue merges compatible follow hints", len(merged["merged_follow_items"]) == 1
+          and len(remaining) == 1 and remaining[0]["post_count"] == 2)
+    ack(db, "cccccc", run(db, "recv", "--session", "cccccc")["msg"])
+    run(db, "room", "follow", "team", "--off", "--session", "cccccc")
+    run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", "three")
+    check("disabled follow stops new notifications",
+          [item for item in run(db, "inbox", "--session", "cccccc")["pending"]
+           if item["kind"] == "follow"] == [])
+
+    long_body = "x" * 2100
+    run(db, "post", "--room", "team", "--session", "aaaaaa", "--body", long_body,
+        "--mention", "u2")
+    long_mention = run(db, "inbox", "--session", "bbbbbb")["pending"][-1]
+    check("long mention snapshot points back to shared history",
+          "truncated" in long_mention["body"] and "--around" in long_mention["body"])
+
+
+def test_claim_retire_and_eject(tmp):
+    db = fresh(tmp, "lifecycle")
+    target = enroll(db, "aaaaaa-old", "worker")
+    current = enroll(db, "bbbbbb-new", "temporary")
+    claimed = run(db, "claim", target["contact"], "--session", "bbbbbb-new",
+                  "--user-approved")
+    check("authorized claim rebinds empty current contact", claimed["claimed"] and claimed["contact"] == "u1")
+    released = run(db, "whoami", "--session", "aaaaaa-old", expect=2)
+    check("old session reports released after claim", released["error"] == "session-released")
+    contacts = run(db, "contacts", "--session", "bbbbbb")
+    check("empty temporary contact is merged away", [c["contact"] for c in contacts["contacts"]] == ["u1"])
+    enroll(db, "cccccc-sender", "sender")
+    run(db, "send", "--to", "u1", "--session", "cccccc", "--body", "pending")
+    refused = run(db, "retire", "--session", "bbbbbb", expect=2)
+    check("plain retire refuses pending reply request", refused["error"] == "unresolved-requests")
+    forced = run(db, "retire", "--session", "bbbbbb", "--force")
+    check("force retire abandons request and retires contact", forced["retired"] and forced["release_effects"]["pending_abandoned"] == 1)
+    preview = run(db, "eject", "--target", "cccccc", expect=None)
+    check("eject defaults to non-mutating preview", preview["action"] == "preview")
+    confirmed = run(db, "eject", "--target", "cccccc", "--confirm")
+    check("confirmed eject releases selected binding", confirmed["count"] == 1)
+
+
+def create_legacy_db(path):
+    conn = sqlite3.connect(path)
     conn.executescript("""
-        CREATE TABLE identities (role TEXT PRIMARY KEY, instance TEXT NOT NULL,
-            project TEXT, last_seen REAL NOT NULL);
-        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT,
-            to_role TEXT NOT NULL, from_role TEXT, body TEXT NOT NULL,
-            attachments TEXT, needs_reply INTEGER DEFAULT 1, in_reply_to INTEGER,
-            created REAL NOT NULL, consumed_at REAL);
-        INSERT INTO identities VALUES ('legacy', 'abc', NULL, 1.0);
-        INSERT INTO messages(project, to_role, from_role, body, created)
-            VALUES (NULL, 'legacy', 'old', 'hello from v0', 1.0);
+        CREATE TABLE identities_v1(project TEXT NOT NULL, role TEXT NOT NULL,
+            instance TEXT NOT NULL, last_seen REAL NOT NULL, session_id TEXT,
+            PRIMARY KEY(project,role));
+        CREATE TABLE messages_v1(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project TEXT NOT NULL,to_role TEXT NOT NULL,from_project TEXT,from_role TEXT,
+            body TEXT NOT NULL,attachments TEXT,needs_reply INTEGER DEFAULT 1,
+            in_reply_to INTEGER,created REAL NOT NULL,consumed_at REAL,claimed_at REAL,
+            lease_until REAL,acked_at REAL,attempts INTEGER NOT NULL DEFAULT 0,
+            abandoned_at REAL);
+        PRAGMA user_version=3;
     """)
+    t = time.time()
+    conn.execute("INSERT INTO identities_v1 VALUES(?,?,?,?,?)",
+                 ("demo", "alice", "a", t, "aaaaaa-old"))
+    conn.execute("INSERT INTO identities_v1 VALUES(?,?,?,?,?)",
+                 ("demo", "bob", "b", t, "bbbbbb-old"))
+    conn.execute("INSERT INTO identities_v1 VALUES(?,?,?,?,?)",
+                 ("junk", "ping", "c", t, None))
+    conn.execute("INSERT INTO messages_v1(project,to_role,from_project,from_role,body,"
+                 "needs_reply,created) VALUES(?,?,?,?,?,?,?)",
+                 ("demo", "bob", "demo", "alice", "legacy hello", 1, t))
     conn.commit()
     conn.close()
-    r = bus(db, "ls", "--all")
-    check("v0 identity migrated into default project",
-          r["identities"][0]["project"] == "default"
-          and r["identities"][0]["role"] == "legacy")
-    bus(db, "register", "--as", "legacy", "--project", "default", "--takeover",
-        "--session", "legacy-session")
-    m = bus(db, "recv", "--as", "legacy", "--project", "default",
-            "--session", "legacy")["msg"]
-    check("v0 message migrated and receivable", m["body"] == "hello from v0")
 
 
-def test_http_transport(tmp):
-    db = fresh_db(tmp, "network")
+def test_legacy_import_and_schema_guards(tmp):
+    source = fresh(tmp, "schema3")
+    target = fresh(tmp, "schema4")
+    create_legacy_db(source)
+    rejected = run(source, "ls", "--project", "demo", expect=2)
+    check("daemon path refuses schema3 without mutation", rejected["error"] == "legacy-db-unsupported")
+    dry = run(target, "import-legacy", source, "--dry-run")
+    check("legacy dry-run reports mappings and skips", dry["contacts"] == 2 and len(dry["skipped_identities"]) == 1)
+    imported = run(target, "import-legacy", source)
+    check("legacy import preserves mapped counts", imported["contacts"] == 2 and imported["messages"] == 1)
+    received = run(target, "recv", "--session", "bbbbbb", "--all")["messages"][0]
+    check("legacy message retains original id and body", received["id"] == 1 and received["body"] == "legacy hello")
+    repeat = run(target, "import-legacy", source, expect=2)
+    check("legacy import is one-shot into empty target", repeat["error"] == "target-not-empty")
+    future = fresh(tmp, "future")
+    conn = sqlite3.connect(future)
+    conn.execute("PRAGMA user_version=99")
+    conn.close()
+    future_result = run(future, "whoami", "--session", "aaaaaa", expect=2)
+    check("future schema is refused without mutation", future_result["error"] == "future-schema")
+
+
+def test_hooks_setup_and_gc(tmp):
+    db = fresh(tmp, "hooks")
+    enroll(db, "aaaaaa-one", "one")
+    env = clean_env()
+    env["BUS_SERVER_INTERNAL"] = "1"
+    env["BUS_DB"] = db
+    payload = json.dumps({"session_id": "aaaaaa-one"})
+    hook = subprocess.run([sys.executable, BUS, "hook-context", "--event", "session-start"],
+                          input=payload, env=env, capture_output=True, text=True)
+    check("SessionStart hook identifies contact without enrolling", hook.returncode == 0 and "u1 (one)" in hook.stdout)
+    unknown = subprocess.run([sys.executable, BUS, "hook-context", "--event", "session-start"],
+                             input=json.dumps({"session_id": "zzzzzz-new"}), env=env,
+                             capture_output=True, text=True)
+    check("unknown SessionStart only hints whoami", "not enrolled" in unknown.stdout)
+    skills_root = os.path.join(tmp, "skills")
+    setup = run(db, "setup", "--scope", "project", "--skill-path", skills_root)
+    skill_file = setup["installed"][0]
+    text = open(skill_file, encoding="utf-8").read()
+    check("generated skill uses contact BOOT", text.startswith("---\n") and "bus whoami" in text and "shared append-only" in text)
+
+    from agent_bus.setup import _merge_hook
+    old_hook = [{"hooks": [{"type": "command",
+                             "command": "bus hook-context --event session-start --project old",
+                             "timeout": 15}]}]
+    upgraded, changed = _merge_hook(old_hook, "bus hook-context --event session-start")
+    check("hook upgrade removes hard-coded legacy project",
+          changed and upgraded[0]["hooks"][0]["command"].endswith("session-start"))
+
+    enroll(db, "bbbbbb-two", "two")
+    run(db, "room", "create", "files", "--session", "aaaaaa", "--members", "u2")
+    drain_and_ack(db, "bbbbbb")
+    source = os.path.join(tmp, "room.txt")
+    with open(source, "w", encoding="utf-8") as stream:
+        stream.write("permanent room attachment")
+    post = run(db, "post", "--room", "files", "--session", "aaaaaa",
+               "--body", "file", "--attach", source)
+    read = run(db, "read", "--room", "files", "--session", "bbbbbb")
+    room_blob = read["posts"][-1]["attachments"][0]["file"]
+    blob_dir = os.path.dirname(room_blob)
+    orphan = os.path.join(blob_dir, "orphan.bin")
+    with open(orphan, "wb") as stream:
+        stream.write(b"orphan")
+    collected = run(db, "gc", "--days", "0")
+    check("GC preserves room-history blobs and removes true orphans",
+          post["post"] == 1 and os.path.isfile(room_blob) and not os.path.exists(orphan)
+          and collected["removed"]["blobs"] >= 1)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_remote_roundtrip(tmp):
+    db = fresh(tmp, "remote")
     token_file = os.path.join(tmp, "token")
-    with open(token_file, "w", encoding="utf-8") as f:
-        f.write("0123456789abcdef0123456789abcdef")
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    server_env = os.environ.copy()
-    server_env.pop("BUS_SERVER_INTERNAL", None)
-    server_env["BUS_TOKEN"] = "ambient-token-must-not-override-explicit-file"
+    with open(token_file, "w", encoding="utf-8") as stream:
+        stream.write("remote-test-token-0123456789abcdef")
+    port = free_port()
+    env = clean_env()
     server = subprocess.Popen(
-        [sys.executable, BUS, "serve", "--db", db, "--listen", "127.0.0.1",
-         "--port", str(port), "--token-file", token_file,
-         "--command-timeout", "20", "--recv-slice", "0.4"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=server_env)
+        [sys.executable, BUS, "serve", "--listen", "127.0.0.1", "--port", str(port),
+         "--token-file", token_file, "--db", db], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    url = f"http://127.0.0.1:{port}"
     try:
-        started = json.loads(server.stdout.readline())
-        check("http server starts with token auth",
-              started["ok"] and started["auth"] == "token"
-              and started["recv_slice_s"] == 0.4)
-        env = os.environ.copy()
-        env.pop("BUS_SERVER_INTERNAL", None)
-        env.update({"BUS_URL": f"http://127.0.0.1:{port}",
-                    "BUS_TOKEN_FILE": token_file,
-                    "BUS_DOWNLOAD_DIR": os.path.join(tmp, "downloads")})
-        doctor = bus_remote(env, "doctor")
-        check("remote doctor reaches shared backend",
-              doctor["backend"] == "http" and doctor["server"]["version"] == "0.4.1")
-        config_path = os.path.join(tmp, "client.json")
-        config_env = os.environ.copy()
-        for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA",
-                    "BUS_SERVER_INTERNAL"):
-            config_env.pop(key, None)
-        config_env.update({"BUS_CONFIG": config_path,
-                           "BUS_DOWNLOAD_DIR": os.path.join(tmp, "config-downloads")})
-        configured = subprocess.run(
-            [sys.executable, BUS, "client-config", "--url",
-             f"http://127.0.0.1:{port}", "--token-file", token_file],
-            env=config_env, capture_output=True, text=True)
-        configured_obj = json.loads(configured.stdout)
-        check("client-config persists URL and token path without token contents",
-              configured.returncode == 0 and configured_obj["ok"]
-              and os.path.isfile(config_path)
-              and "0123456789abcdef" not in open(config_path, encoding="utf-8").read())
-        configured_doctor = bus_remote(config_env, "doctor")
-        check("hook-style client works without inherited BUS_URL/token env",
-              configured_doctor["backend"] == "http"
-              and configured_doctor["client"]["config"] == config_path)
-        default_env = env.copy()
-        default_env.update({"BUS_PROJECT": "client-project",
-                            "BUS_SESSION": "client-session-abcdef",
-                            "BUS_ROLE": "env-worker"})
-        env_registered = bus_remote(
-            default_env, "register", "--as", "env-worker", auto_session=False)
-        env_sent = bus_remote(
-            default_env, "send", "--to", "env-worker", "--body", "env-defaults",
-            auto_session=False)
-        env_received = bus_remote(
-            default_env, "recv", "--as", "env-worker", auto_session=False)
-        check("remote client materializes BUS_PROJECT, BUS_SESSION, and BUS_ROLE",
-              env_registered["project"] == "client-project"
-              and env_sent["sent"][0]["to"] == "env-worker"
-              and env_received["msg"]["body"] == "env-defaults")
-        bus_remote(env, "register", "--as", "sender", "--project", "net")
-        bus_remote(env, "register", "--as", "receiver", "--project", "net")
-        server_secret = os.path.join(tmp, "server-only-secret.txt")
-        with open(server_secret, "w", encoding="utf-8") as f:
-            f.write("must-not-be-readable-through-send")
-        raw_attach_payload = json.dumps({
-            "command": "send",
-            "client_protocol": BUS_MODULE.PROTOCOL_VERSION,
-            "argv": ["send", "--to", "receiver", "--from", "sender",
-                     "--project", "net", "--session", "net-sender-session",
-                     "--body", "blocked", "--attach", server_secret],
-            "stdin": "", "uploads": []}).encode("utf-8")
-        raw_attach_request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/command", data=raw_attach_payload,
-            headers={"Authorization": "Bearer 0123456789abcdef0123456789abcdef",
-                     "Content-Type": "application/json"}, method="POST")
-        try:
-            urllib.request.urlopen(raw_attach_request, timeout=2)
-            raw_attach_error = None
-        except urllib.error.HTTPError as e:
-            raw_attach_error = json.loads(e.read().decode("utf-8"))
-        check("remote attachments must be supplied by the client upload envelope",
-              raw_attach_error is not None
-              and raw_attach_error["error"] == "invalid-remote-attachments")
-        src = os.path.join(tmp, "remote.txt")
-        with open(src, "w", encoding="utf-8") as f:
-            f.write("network snapshot")
-        bus_remote(env, "send", "--to", "receiver", "--from", "sender",
-                   "--project", "net", "--body", "remote task", "--notify",
-                   "--attach", src)
-        with open(src, "w", encoding="utf-8") as f:
-            f.write("mutated")
-        received = bus_remote(env, "recv", "--as", "receiver", "--project", "net")
-        local_attachment = received["msg"]["attachments"][0]["file"]
-        check("remote attachment downloads to client and keeps snapshot",
-              os.path.isfile(local_attachment)
-              and open(local_attachment, encoding="utf-8").read() == "network snapshot"
-              and received["msg"]["attachments"][0]["name"] == "remote.txt")
-        result = []
+        for _ in range(100):
+            if server.poll() is not None:
+                raise AssertionError(server.stderr.read())
+            try:
+                with urllib.request.urlopen(url + "/v1/health", timeout=0.1) as response:
+                    if json.loads(response.read())["protocol"] == 5:
+                        break
+            except Exception:
+                time.sleep(0.03)
+        remote_env = clean_env()
+        remote_env["BUS_URL"] = url
+        remote_env["BUS_TOKEN_FILE"] = token_file
 
-        def waiter():
-            result.append(bus_remote(env, "recv", "--as", "receiver",
-                                     "--project", "net", "--wait", "--timeout", "5"))
+        def remote(*argv, expect=0):
+            proc = subprocess.run([sys.executable, BUS, *map(str, argv)], env=remote_env,
+                                  capture_output=True, text=True)
+            assert proc.returncode == expect, (argv, proc.stdout, proc.stderr)
+            return json.loads(proc.stdout)
 
-        thread = threading.Thread(target=waiter)
-        wait_thread_started = time.monotonic()
-        thread.start()
-        while time.monotonic() - wait_thread_started < 0.8:
-            time.sleep(0.05)
-        during_wait = bus_remote(env, "ls", "--project", "net")
-        receiver_facts = next(
-            item for item in during_wait["identities"] if item["role"] == "receiver")
-        check("ls does not persist or infer wait/runtime state",
-              "waiting" not in receiver_facts and "receivable" not in receiver_facts
-              and "alive" not in receiver_facts and "state" not in receiver_facts)
-        bus_remote(env, "send", "--to", "receiver", "--from", "sender",
-                   "--project", "net", "--body", "wake", "--notify")
-        thread.join(timeout=5)
-        check("remote client renews bounded recv slices and pulls new mail",
-              len(result) == 1 and result[0]["msg"]["body"] == "wake")
-        wait_started = time.monotonic()
-        empty = bus_remote(env, "recv", "--as", "receiver", "--project", "net",
-                           "--wait", "--timeout", "0.55")
-        waited = time.monotonic() - wait_started
-        check("remote logical timeout spans multiple daemon slices",
-              empty["msg"] is None and 0.45 <= waited < 2.0)
-        raw_payload = json.dumps({
-            "command": "recv",
-            "client_protocol": BUS_MODULE.PROTOCOL_VERSION,
-            "argv": ["recv", "--as", "receiver", "--project", "net",
-                     "--session", "net-receiver-session", "--wait",
-                     "--timeout", "5"],
-            "stdin": "", "uploads": []}).encode("utf-8")
-        raw_request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/command", data=raw_payload,
-            headers={"Authorization": "Bearer 0123456789abcdef0123456789abcdef",
-                     "Content-Type": "application/json"}, method="POST")
-        raw_started = time.monotonic()
-        with urllib.request.urlopen(raw_request, timeout=2) as response:
-            raw_result = json.loads(response.read().decode("utf-8"))
-        raw_waited = time.monotonic() - raw_started
-        raw_stdout = json.loads(raw_result["stdout"])
-        check("daemon clamps one raw recv worker to its configured slice",
-              raw_result["code"] == 0 and raw_stdout["msg"] is None
-              and raw_waited < 1.0)
-        bus_remote(env, "send", "--to", "receiver", "--from", "sender",
-                   "--project", "net", "--body", "must-reply")
-        bus_remote(env, "recv", "--as", "receiver", "--project", "net")
-        hook = subprocess.run(
-            [sys.executable, BUS, "hook-context", "--event", "stop",
-             "--project", "net"], input=json.dumps({"session_id": "net-receiver-session"}),
-            env=env, capture_output=True, text=True)
-        check("remote Stop hook preserves exit-2 debt gate",
-              hook.returncode == 2 and "owe" in hook.stderr)
-        bad_env = env.copy()
-        bad_env.pop("BUS_TOKEN_FILE")
-        bad_env["BUS_TOKEN"] = "x" * 32
-        denied = subprocess.run([sys.executable, BUS, "doctor"], env=bad_env,
-                                capture_output=True, text=True)
-        check("wrong network token is rejected", denied.returncode == 2
-              and json.loads(denied.stdout)["status"] == 401)
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/command",
-            data=json.dumps({"command": "ls",
-                             "client_protocol": BUS_MODULE.PROTOCOL_VERSION,
-                             "argv": ["setup"],
-                             "stdin": "", "uploads": []}).encode("utf-8"),
-            headers={"Authorization": "Bearer 0123456789abcdef0123456789abcdef",
-                     "Content-Type": "application/json"}, method="POST")
-        try:
-            urllib.request.urlopen(request, timeout=5)
-            mismatch_rejected = False
-        except urllib.error.HTTPError as e:
-            mismatch_rejected = e.code == 403
-        check("server rejects command whitelist mismatch", mismatch_rejected)
-        incompatible_request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/command",
-            data=json.dumps({"command": "ls", "argv": ["ls"],
-                             "stdin": "", "uploads": []}).encode("utf-8"),
-            headers={"Authorization": "Bearer 0123456789abcdef0123456789abcdef",
-                     "Content-Type": "application/json"}, method="POST")
-        try:
-            urllib.request.urlopen(incompatible_request, timeout=5)
-            protocol_rejected = False
-        except urllib.error.HTTPError as e:
-            protocol_rejected = e.code == 409
-        check("server rejects missing/incompatible client protocol before command",
-              protocol_rejected)
-        insecure = subprocess.run(
-            [sys.executable, BUS, "serve", "--db", fresh_db(tmp, "insecure"),
-             "--listen", "0.0.0.0", "--insecure"],
-            capture_output=True, text=True, timeout=5)
-        check("unauthenticated server cannot bind a non-loopback address",
-              insecure.returncode == 2
-              and json.loads(insecure.stdout)["error"] ==
-              "insecure-nonloopback-forbidden")
-        forbidden_db = fresh_db(tmp, "client-must-not-open")
-        client_env = os.environ.copy()
-        client_env.pop("BUS_SERVER_INTERNAL", None)
-        direct = subprocess.run(
-            [sys.executable, BUS, "--db", forbidden_db, "ls"], env=client_env,
-            capture_output=True, text=True, timeout=5)
-        check("agent clients cannot bypass daemon with --db",
-              direct.returncode == 2 and not os.path.exists(forbidden_db))
+        remote("whoami", "--session", "aaaaaa-remote", "--name", "alice")
+        remote("whoami", "--session", "bbbbbb-remote", "--name", "bob")
+        remote("room", "create", "remote-room", "--session", "aaaaaa", "--members", "u2")
+        remote("post", "--room", "remote-room", "--session", "aaaaaa", "--body", "hello")
+        read = remote("read", "--room", "remote-room", "--session", "bbbbbb")
+        check("remote read auto-confirms mark-read after bytes", read["mark_read_ack"]["ok"])
+        state = remote("rooms", "--session", "bbbbbb")
+        check("remote mark-read makes unread zero", state["rooms"][0]["unread"] == 0)
+        remote("send", "--to", "bob", "--session", "aaaaaa", "--body", "request")
+        message = remote("recv", "--session", "bbbbbb", "--all")["messages"][-1]
+        debt = remote("owed", "--session", "bbbbbb")
+        check("remote recv auto-ACKs contact inbox", any(item["id"] == message["id"] for item in debt["owed"]))
     finally:
         server.terminate()
         try:
             server.wait(timeout=5)
         except subprocess.TimeoutExpired:
             server.kill()
-            server.wait(timeout=5)
-
-
-def test_hook_setup_portability(tmp):
-    project_dir = os.path.join(tmp, "hook-project")
-    os.makedirs(project_dir, exist_ok=True)
-    fake_home = os.path.join(tmp, "setup-home")
-    skill_targets = BUS_MODULE._setup_targets(
-        "skill", "project", cwd=project_dir, home=fake_home)
-    global_targets = BUS_MODULE._setup_targets(
-        "skill", "global", cwd=project_dir, home=fake_home)
-    hook_targets = BUS_MODULE._setup_targets(
-        "hook", "global", cwd=project_dir, home=fake_home)
-    check("setup target resolver uses canonical project skill directories",
-          skill_targets["claude"] == os.path.join(
-              project_dir, ".claude", "skills", "agent-bus", "SKILL.md")
-          and skill_targets["codex"] == os.path.join(
-              project_dir, ".agents", "skills", "agent-bus", "SKILL.md"))
-    check("setup target resolver uses canonical global Codex and hook layers",
-          global_targets["codex"] == os.path.join(
-              fake_home, ".agents", "skills", "agent-bus", "SKILL.md")
-          and hook_targets["claude"] == os.path.join(
-              fake_home, ".claude", "settings.json")
-          and hook_targets["codex"] == os.path.join(
-              fake_home, ".codex", "hooks.json"))
-
-    skill_setup = subprocess.run(
-        [sys.executable, BUS, "setup", "--scope", "project"],
-        cwd=project_dir, capture_output=True, text=True)
-    skill_obj = json.loads(skill_setup.stdout)
-    check("project skill setup writes both vendor discovery trees",
-          skill_setup.returncode == 0 and skill_obj["scope"] == "project"
-          and os.path.isfile(skill_targets["claude"])
-          and os.path.isfile(skill_targets["codex"]))
-    custom_root = os.path.join(project_dir, ".skillshare", "skills")
-    custom_setup = subprocess.run(
-        [sys.executable, BUS, "setup", "--scope", "project",
-         "--skill-path", custom_root, "--skill-path",
-         os.path.join(custom_root, "agent-bus")],
-        cwd=project_dir, capture_output=True, text=True)
-    custom_obj = json.loads(custom_setup.stdout)
-    custom_skill = os.path.join(custom_root, "agent-bus", "SKILL.md")
-    check("custom skill path supports SkillShare source and de-duplicates targets",
-          custom_setup.returncode == 0 and custom_obj["source"] == "custom"
-          and custom_obj["installed"][0] == custom_skill
-          and all(os.path.isfile(path) for path in custom_obj["installed"]))
-    with open(custom_skill, encoding="utf-8") as f:
-        generated_skill = f.read()
-    package_parts = []
-    for path in custom_obj["installed"]:
-        if path.endswith(".md"):
-            with open(path, encoding="utf-8") as f:
-                package_parts.append(f.read())
-    generated_package = "\n".join(package_parts)
-    check("generated skill starts with YAML frontmatter delimiter",
-          generated_skill.startswith("---\n"))
-    check("generated skill documents per-runtime configuration and secrets",
-          "## Configuration and secrets"
-          in generated_package
-          and "One token per daemon deployment, shared by all its logical projects"
-          in generated_package
-          and "~/.agent-bus/client.json" in generated_package
-          and "/run/secrets/agent-bus-token" in generated_package
-          and "CLI contract is UTF-8 on stdout/stderr" in generated_package)
-    check("generated skill gates daemon and hook activation",
-          "ordinary client agent MUST NOT start" in generated_package
-          and "bus serve --listen 127.0.0.1" in generated_package
-          and "Hooks are OPTIONAL" in generated_package
-          and "lifecycle does not require hooks" in generated_package)
-    check("generated skill documents GUI recovery without false wake guarantees",
-          "durable role mailbox, not anyone's liveness" in generated_package
-          and "observationally equivalent" in generated_package
-          and "daemon does not persist wait/online state" in generated_package
-          and "block in the foreground with bus" in generated_package
-          and "Never park or start new work with debts" in generated_package
-          and "Never size bus park" in generated_package
-          and "Do not poll it, do not narrate it" in generated_package)
-    start_script = os.path.join(HERE, "scripts", "start_bus_server.ps1")
-    with open(start_script, encoding="utf-8") as f:
-        start_script_text = f.read()
-    check("Windows daemon helper defaults to loopback",
-          '[string]$ListenAddress = "127.0.0.1"' in start_script_text)
-
-    codex_dir = os.path.join(project_dir, ".codex")
-    os.makedirs(codex_dir, exist_ok=True)
-    codex_path = os.path.join(codex_dir, "hooks.json")
-    unrelated = {"hooks": {"SessionStart": [{"hooks": [{
-        "type": "command", "command": "other-tool start"}]}]}}
-    with open(codex_path, "w", encoding="utf-8") as f:
-        json.dump(unrelated, f)
-    first = subprocess.run(
-        [sys.executable, BUS, "setup", "--hooks", "--project", "alpha"],
-        cwd=project_dir, capture_output=True, text=True)
-    first_obj = json.loads(first.stdout)
-    check("hook setup preflights and reports the runtime bus executable",
-          first.returncode == 0 and os.path.isfile(first_obj["runner"]))
-    second = subprocess.run(
-        [sys.executable, BUS, "setup", "--hooks", "--project", "beta"],
-        cwd=project_dir, capture_output=True, text=True)
-    with open(codex_path, encoding="utf-8") as f:
-        cfg = json.load(f)
-    serialized = json.dumps(cfg)
-    check("hook setup updates an old project without deleting unrelated hooks",
-          second.returncode == 0 and "--project beta" in serialized
-          and "--project alpha" not in serialized and "other-tool start" in serialized)
-    check("hook setup remains idempotent with one agent-bus hook per event",
-          serialized.count("bus hook-context --event session-start") == 1
-          and serialized.count("bus hook-context --event stop") == 1)
-
-    global_env = os.environ.copy()
-    global_env["HOME"] = fake_home
-    global_env["USERPROFILE"] = fake_home
-    global_setup = subprocess.run(
-        [sys.executable, BUS, "setup", "--hooks", "--scope", "global"],
-        cwd=project_dir, env=global_env, capture_output=True, text=True)
-    global_obj = json.loads(global_setup.stdout)
-    with open(hook_targets["codex"], encoding="utf-8") as f:
-        global_cfg = json.load(f)
-    global_serialized = json.dumps(global_cfg)
-    check("global hook setup writes user layers without pinning one project",
-          global_setup.returncode == 0 and global_obj["scope"] == "global"
-          and "--project" not in global_serialized)
-    rejected = subprocess.run(
-        [sys.executable, BUS, "setup", "--hooks", "--scope", "global",
-         "--project", "wrong"], cwd=project_dir, env=global_env,
-        capture_output=True, text=True)
-    check("global hook setup rejects a hard-coded project",
-          rejected.returncode == 2
-          and json.loads(rejected.stdout)["error"] == "project-with-global-hooks")
 
 
 def main():
-    with tempfile.TemporaryDirectory() as tmp:
-        for fn in [test_register_ls_leave, test_name_validation,
-                   test_utf8_redirected_output, test_collision_guard,
-                   test_concurrent_register_guard,
-                   test_session_auth_and_quit, test_admin_eject, test_isolation,
-                   test_fifo_and_race, test_reply_obligations, test_requeue,
-                   test_delivery_lease_and_redelivery,
-                   test_batch_recv_and_owed_reminder,
-                   test_role_mailbox_survives_release,
-                   test_attachments_snapshot, test_gc_keeps_debts,
-                   test_hook_context, test_v0_migration, test_http_transport,
-                   test_hook_setup_portability]:
-            fn(tmp)
+    with tempfile.TemporaryDirectory(prefix="agent-bus-v5-tests-") as tmp:
+        for test in (
+            test_identity_and_names,
+            test_identity_concurrency_prefix_and_human,
+            test_legacy_compatibility,
+            test_delivery_and_debts,
+            test_rooms_mentions_reads_and_follow,
+            test_room_resolution_and_follow_edges,
+            test_claim_retire_and_eject,
+            test_legacy_import_and_schema_guards,
+            test_hooks_setup_and_gc,
+            test_remote_roundtrip,
+        ):
+            test(tmp)
     print(f"OK: {len(PASSED)} checks passed")
     for name in PASSED:
         print(f"  [ok] {name}")

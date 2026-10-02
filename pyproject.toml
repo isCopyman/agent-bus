@@ -1,7 +1,7 @@
 [project]
 name = "agent-bus"
-version = "0.4.1"
-description = "squad-style minimal CLI message bus for agent collaboration"
+version = "0.5.0"
+description = "durable contact, direct-message, and room bus for agent collaboration"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.9"
