@@ -11,19 +11,9 @@ def _columns(conn, table):
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
-def _unique_import_name(target, desired, project):
-    candidates = [desired, f"{desired}@{project}"]
-    suffix = 2
-    while True:
-        candidate = candidates.pop(0) if candidates else f"{desired}@{project}-{suffix}"
-        suffix += 1
-        try:
-            display, key = validate_public_name(candidate, "display name")
-        except ValueError:
-            continue
-        if target.execute("SELECT 1 FROM contacts WHERE name_key=? AND retired_at IS NULL",
-                          (key,)).fetchone() is None:
-            return display, key
+def _import_name(target, desired, project):
+    del target, project
+    return validate_public_name(desired, "display name")
 
 
 def cmd_import_legacy(target, args):
@@ -33,7 +23,7 @@ def cmd_import_legacy(target, args):
     occupied = sum(target.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                    for table in ("contacts", "contact_bindings", "claim_audit", "rooms",
                                  "room_members", "room_posts", "post_mentions", "inbox_items",
-                                 "legacy_imports"))
+                                 "legacy_imports", "contact_title_history", "migration_reports"))
     if occupied:
         return {"ok": False, "error": "target-not-empty",
                 "detail": "import-legacy requires an empty schema-4 database"}
@@ -49,7 +39,8 @@ def cmd_import_legacy(target, args):
         message_cols = _columns(source, "messages_v1")
         messages = source.execute("SELECT * FROM messages_v1 ORDER BY id").fetchall()
         report = {"contacts": 0, "rooms": 0, "messages": 0,
-                  "skipped_identities": [], "skipped_messages": []}
+                  "skipped_identities": [], "skipped_messages": [],
+                  "alias_conflicts": []}
         if args.dry_run:
             valid = [row for row in identities if row["session_id"]]
             report["contacts"] = len({row["session_id"] for row in valid})
@@ -81,10 +72,10 @@ def cmd_import_legacy(target, args):
                 continue
             contact_id = credential_to_contact.get(row["session_id"])
             if contact_id is None:
-                display, key = _unique_import_name(target, row["role"], project)
+                display, key = _import_name(target, row["role"], project)
                 cur = target.execute(
-                    "INSERT INTO contacts(kind,display_name,name_key,created,last_seen) "
-                    "VALUES('agent',?,?,?,?)",
+                    "INSERT INTO contacts(kind,display_name,name_key,name_source,created,last_seen) "
+                    "VALUES('agent',?,?,'manual',?,?)",
                     (display, key, time.time(), row["last_seen"] or 0))
                 contact_id = cur.lastrowid
                 target.execute(
@@ -119,14 +110,27 @@ def cmd_import_legacy(target, args):
                 alias = f"legacy-{contact_id}"
                 alias_key = alias.casefold()
             existing = target.execute(
-                "SELECT 1 FROM room_members WHERE room_id=? AND contact_id=?",
+                "SELECT alias,alias_key FROM room_members WHERE room_id=? AND contact_id=?",
                 (project_to_room[project], contact_id)).fetchone()
             if existing:
+                if existing["alias_key"] != alias_key:
+                    report["alias_conflicts"].append(
+                        {"project": project, "role": role, "contact": f"u{contact_id}",
+                         "kept": existing["alias"]})
                 continue
-            target.execute(
-                "INSERT INTO room_members(room_id,contact_id,alias,alias_key,joined_at) "
-                "VALUES(?,?,?,?,?)",
-                (project_to_room[project], contact_id, alias, alias_key, time.time()))
+            try:
+                target.execute(
+                    "INSERT INTO room_members(room_id,contact_id,alias,alias_key,joined_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (project_to_room[project], contact_id, alias, alias_key, time.time()))
+            except sqlite3.IntegrityError:
+                occupied = target.execute(
+                    "SELECT contact_id,alias FROM room_members WHERE room_id=? AND alias_key=? "
+                    "AND left_at IS NULL",
+                    (project_to_room[project], alias_key)).fetchone()
+                report["alias_conflicts"].append(
+                    {"project": project, "role": role, "contact": f"u{contact_id}",
+                     "kept_by": f"u{occupied['contact_id']}" if occupied else None})
 
         for row in messages:
             project = row["project"] or "default"

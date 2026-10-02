@@ -21,6 +21,7 @@ from .identity import (
 from .hooks import cmd_hook_context
 from .inbox import cmd_ack, cmd_gc, cmd_inbox, cmd_owed, cmd_recv, cmd_requeue, cmd_send
 from .migration import cmd_import_legacy
+from .metadata import machine_name, session_title
 from .rooms import cmd_mark_read, cmd_post, cmd_read, cmd_room, cmd_rooms
 from .setup import cmd_setup
 
@@ -66,20 +67,33 @@ def build_parser():
     common.add_argument("--human", action="store_true", default=argparse.SUPPRESS,
                         help="use the local human credential explicitly")
     common.add_argument("--project", default=argparse.SUPPRESS,
-                        help="deprecated room-scoped compatibility alias")
+                        help=argparse.SUPPRESS)
     common.add_argument("--url", default=argparse.SUPPRESS)
     common.add_argument("--ca", default=argparse.SUPPRESS)
     common.add_argument("--client-harness", default=argparse.SUPPRESS,
                         help=argparse.SUPPRESS)
     common.add_argument("--client-cwd-label", default=argparse.SUPPRESS,
                         help=argparse.SUPPRESS)
+    common.add_argument("--client-machine-name", default=argparse.SUPPRESS,
+                        help=argparse.SUPPRESS)
+    common.add_argument("--client-session-title", default=argparse.SUPPRESS,
+                        help=argparse.SUPPRESS)
     server_common = argparse.ArgumentParser(add_help=False)
     server_common.add_argument("--db", default=argparse.SUPPRESS)
 
     parser = argparse.ArgumentParser(
         prog="bus", parents=[common],
-        description="agent-bus: durable contacts, direct messages, and shared rooms")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="agent-bus: durable contacts, direct messages, and shared rooms",
+        epilog="""commands:
+  Daily      whoami, contacts, send, recv, owed
+  Rooms      rooms, room, post, read
+  Identity   name, claim, retire
+  Maintenance inbox, ack, requeue, setup, doctor, serve, client-config,
+              eject, gc, import-legacy
+
+Run `bus COMMAND --help` for command-specific options.""")
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     who = sub.add_parser("whoami", parents=[common])
     who.add_argument("--name")
@@ -87,6 +101,8 @@ def build_parser():
     rename.add_argument("new_name")
     contacts = sub.add_parser("contacts", parents=[common])
     contacts.add_argument("--history")
+    contacts.add_argument("--find", metavar="TEXT")
+    contacts.add_argument("--all", action="store_true")
     claim = sub.add_parser("claim", parents=[common])
     claim.add_argument("contact")
     claim.add_argument("--proof-session")
@@ -107,10 +123,13 @@ def build_parser():
     send.add_argument("--notify", action="store_true")
     send.add_argument("--reply-to", dest="reply_to", type=int)
     send.add_argument("--needs-reply", dest="force_needs_reply", action="store_true")
-    send.add_argument("--from", dest="sender", default=os.environ.get("BUS_ROLE"))
+    send.add_argument("--from", dest="sender", default=os.environ.get("BUS_ROLE"),
+                      help=argparse.SUPPRESS)
+    send.add_argument("--room",
+                      help="room context used only to resolve the DM recipient; does not post to the room")
 
     recv = sub.add_parser("recv", parents=[common])
-    recv.add_argument("--as", dest="role")
+    recv.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     recv.add_argument("--wait", action="store_true")
     recv.add_argument("--all", action="store_true")
     recv.add_argument("--timeout", type=float, default=570.0)
@@ -119,20 +138,20 @@ def build_parser():
     ack = sub.add_parser("ack", parents=[common])
     ack.add_argument("msgid", type=int)
     ack.add_argument("--attempt", type=int, required=True)
-    ack.add_argument("--as", dest="role")
+    ack.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     requeue = sub.add_parser("requeue", parents=[common])
     requeue.add_argument("msgid", type=int)
     requeue.add_argument("--attempt", type=int)
-    requeue.add_argument("--as", dest="role")
+    requeue.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     inbox = sub.add_parser("inbox", parents=[common])
-    inbox.add_argument("--as", dest="role")
+    inbox.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     owed = sub.add_parser("owed", parents=[common])
-    owed.add_argument("--as", dest="role")
+    owed.add_argument("--as", dest="role", help=argparse.SUPPRESS)
 
     leave = sub.add_parser("leave", parents=[common])
-    leave.add_argument("--as", dest="role")
+    leave.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     quit_parser = sub.add_parser("quit", parents=[common])
-    quit_parser.add_argument("--as", dest="role")
+    quit_parser.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     quit_parser.add_argument("--force", action="store_true")
     retire = sub.add_parser("retire", parents=[common])
     retire.add_argument("--force", action="store_true")
@@ -169,7 +188,7 @@ def build_parser():
     mode.add_argument("--before", type=int)
     mode.add_argument("--around", type=int)
     read.add_argument("--limit", type=int, default=50)
-    mark_read = sub.add_parser("mark-read", parents=[common], help=argparse.SUPPRESS)
+    mark_read = sub.add_parser("mark-read", parents=[common])
     mark_read.add_argument("--room", required=True)
     mark_read.add_argument("--post", required=True, type=int)
 
@@ -236,6 +255,13 @@ def main():
     args.ca = getattr(args, "ca", None)
     args.client_harness = getattr(args, "client_harness", None) or _harness_name()
     args.client_cwd_label = getattr(args, "client_cwd_label", None) or os.path.basename(os.getcwd())
+    args.client_machine_name = getattr(args, "client_machine_name", None) or machine_name()
+    args.client_session_title = getattr(args, "client_session_title", None)
+    if args.cmd == "whoami" and os.environ.get("BUS_REMOTE_EXECUTION") != "1":
+        args.client_session_title = args.client_session_title or session_title(
+            args.client_harness, args.session,
+            os.environ.get("BUS_TRANSCRIPT_PATH") or os.environ.get("CLAUDE_TRANSCRIPT_PATH"),
+        )
 
     if args.cmd == "serve":
         try:

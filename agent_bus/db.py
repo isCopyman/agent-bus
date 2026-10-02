@@ -2,8 +2,10 @@
 
 import os
 import sqlite3
+import re
+import unicodedata
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class SchemaError(RuntimeError):
@@ -41,6 +43,9 @@ def _init_schema(conn):
         )
     if ver == SCHEMA_VERSION:
         return
+    if ver == 4:
+        _migrate_v4_to_v5(conn)
+        return
     legacy_tables = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name IN ('identities','identities_v1','messages','messages_v1')"
@@ -58,14 +63,17 @@ def _init_schema(conn):
             kind         TEXT NOT NULL CHECK (kind IN ('agent','human')),
             display_name TEXT NOT NULL,
             name_key     TEXT NOT NULL,
+            name_source  TEXT NOT NULL CHECK (name_source IN ('manual','title_seed','fallback')),
             harness      TEXT,
+            machine_name TEXT,
             cwd_label    TEXT,
+            session_title TEXT,
+            title_observed_at REAL,
             created      REAL NOT NULL,
             last_seen    REAL NOT NULL,
             retired_at   REAL
         );
-        CREATE UNIQUE INDEX active_contact_name
-            ON contacts(name_key) WHERE retired_at IS NULL;
+        CREATE INDEX contact_name_lookup ON contacts(name_key);
         CREATE TABLE contact_bindings (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
             credential     TEXT NOT NULL,
@@ -86,14 +94,23 @@ def _init_schema(conn):
             new_binding_id INTEGER REFERENCES contact_bindings(id),
             method         TEXT NOT NULL
         );
+        CREATE TABLE contact_title_history (
+            contact_id  INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+            title       TEXT NOT NULL,
+            title_key   TEXT NOT NULL,
+            observed_at REAL NOT NULL,
+            PRIMARY KEY (contact_id, title_key)
+        );
+        CREATE INDEX contact_title_lookup ON contact_title_history(title_key);
         CREATE TABLE rooms (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             name        TEXT NOT NULL,
-            name_key    TEXT NOT NULL UNIQUE,
+            name_key    TEXT NOT NULL,
             created_by  INTEGER NOT NULL REFERENCES contacts(id),
             created     REAL NOT NULL,
             archived_at REAL
         );
+        CREATE UNIQUE INDEX active_room_name ON rooms(name_key) WHERE archived_at IS NULL;
         CREATE TABLE room_members (
             room_id           INTEGER NOT NULL REFERENCES rooms(id),
             contact_id        INTEGER NOT NULL REFERENCES contacts(id),
@@ -153,10 +170,115 @@ def _init_schema(conn):
             source_path TEXT NOT NULL,
             imported_at REAL NOT NULL
         );
+        CREATE TABLE migration_reports (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            version INTEGER NOT NULL,
+            kind    TEXT NOT NULL,
+            detail  TEXT NOT NULL,
+            created REAL NOT NULL
+        );
         """
     )
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _normalized_key(value):
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
+def _migrate_v4_to_v5(conn):
+    """Upgrade the deployed contact database atomically in place."""
+    import time
+
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DROP INDEX IF EXISTS active_contact_name")
+        conn.execute("ALTER TABLE contacts ADD COLUMN name_source TEXT NOT NULL DEFAULT 'manual'")
+        conn.execute("ALTER TABLE contacts ADD COLUMN machine_name TEXT")
+        conn.execute("ALTER TABLE contacts ADD COLUMN session_title TEXT")
+        conn.execute("ALTER TABLE contacts ADD COLUMN title_observed_at REAL")
+        conn.execute(
+            "CREATE TABLE rooms_v5 (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name TEXT NOT NULL,name_key TEXT NOT NULL,"
+            "created_by INTEGER NOT NULL REFERENCES contacts(id),"
+            "created REAL NOT NULL,archived_at REAL)"
+        )
+        conn.execute(
+            "INSERT INTO rooms_v5(id,name,name_key,created_by,created,archived_at) "
+            "SELECT id,name,name_key,created_by,created,archived_at FROM rooms"
+        )
+        conn.execute("DROP TABLE rooms")
+        conn.execute("ALTER TABLE rooms_v5 RENAME TO rooms")
+        statements = [
+            "CREATE INDEX contact_name_lookup ON contacts(name_key)",
+            "CREATE UNIQUE INDEX active_room_name ON rooms(name_key) WHERE archived_at IS NULL",
+            """CREATE TABLE contact_title_history (
+                contact_id  INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+                title       TEXT NOT NULL,
+                title_key   TEXT NOT NULL,
+                observed_at REAL NOT NULL,
+                PRIMARY KEY (contact_id, title_key)
+            )""",
+            "CREATE INDEX contact_title_lookup ON contact_title_history(title_key)",
+            """CREATE TABLE migration_reports (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                version INTEGER NOT NULL,
+                kind    TEXT NOT NULL,
+                detail  TEXT NOT NULL,
+                created REAL NOT NULL
+            )""",
+        ]
+        for statement in statements:
+            conn.execute(statement)
+
+        # Schema 4's importer made globally duplicated roles unique by changing
+        # role -> role@project[-N]. Display names are now allowed to repeat, so
+        # restore only names that exactly match that generated pattern.
+        rows = conn.execute(
+            "SELECT c.id,c.display_name,m.alias,r.name room_name "
+            "FROM contacts c JOIN room_members m ON m.contact_id=c.id "
+            "JOIN rooms r ON r.id=m.room_id WHERE m.alias IS NOT NULL "
+            "ORDER BY c.id,r.id"
+        ).fetchall()
+        restored = set()
+        for row in rows:
+            if row["id"] in restored:
+                continue
+            pattern = rf"^{re.escape(row['alias'])}@{re.escape(row['room_name'])}(?:-[2-9][0-9]*)?$"
+            if re.fullmatch(pattern, row["display_name"], re.IGNORECASE):
+                conn.execute(
+                    "UPDATE contacts SET display_name=?,name_key=? WHERE id=?",
+                    (row["alias"], _normalized_key(row["alias"]), row["id"]),
+                )
+                restored.add(row["id"])
+
+        # This should be impossible under schema 4's unique index, but record
+        # the factual conflict if a hand-edited database reaches migration.
+        conflicts = conn.execute(
+            "SELECT room_id,alias_key,GROUP_CONCAT(contact_id) contacts "
+            "FROM room_members WHERE alias_key IS NOT NULL AND left_at IS NULL "
+            "GROUP BY room_id,alias_key HAVING COUNT(*)>1"
+        ).fetchall()
+        for row in conflicts:
+            conn.execute(
+                "INSERT INTO migration_reports(version,kind,detail,created) VALUES(5,?,?,?)",
+                ("room-alias-conflict",
+                 f"r{row['room_id']} alias key {row['alias_key']!r}: {row['contacts']}",
+                 time.time()),
+            )
+        broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if broken:
+            raise sqlite3.IntegrityError(f"foreign key check failed during schema 5 migration: {broken}")
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 __all__ = ["SCHEMA_VERSION", "SchemaError", "connect", "resolve_db"]

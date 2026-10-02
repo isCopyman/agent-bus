@@ -3,7 +3,8 @@
 import json
 import sys
 
-from .identity import binding_matches, session_arg
+from .identity import _refresh_metadata, binding_matches, session_arg
+from .metadata import session_title
 from .inbox import _owed_rows
 
 
@@ -24,6 +25,15 @@ def cmd_hook_context(conn, args):
     supplied = payload.get("session_id") or session_arg(args)
     matches = binding_matches(conn, supplied, active_only=True) if supplied else []
     actor = matches[0] if len(matches) == 1 else None
+    if actor is not None:
+        discovered = getattr(args, "client_session_title", None)
+        if not discovered and payload.get("transcript_path"):
+            discovered = session_title(
+                getattr(args, "client_harness", None), supplied, payload.get("transcript_path"))
+        if discovered:
+            args.client_session_title = discovered
+            actor = _refresh_metadata(conn, actor, args)
+            conn.commit()
     if args.event == "session-start":
         if actor is None:
             hint = f" --session {supplied}" if supplied else " --session <current-id>"

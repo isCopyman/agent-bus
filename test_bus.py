@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Regression tests for agent-bus 0.5. Stdlib only: python test_bus.py"""
+"""Regression tests for agent-bus 0.6. Stdlib only: python test_bus.py"""
 
 import json
 import os
@@ -26,7 +26,8 @@ def clean_env():
     env = os.environ.copy()
     for key in ("BUS_URL", "BUS_TOKEN", "BUS_TOKEN_FILE", "BUS_CA", "BUS_CONFIG",
                 "BUS_PROJECT", "BUS_ROLE", "BUS_SESSION", "CODEX_SESSION_ID",
-                "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "GROK_SESSION_ID"):
+                "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "GROK_SESSION_ID",
+                "BUS_PRESENCE_SNAPSHOT", "BUS_TRANSCRIPT_PATH"):
         env.pop(key, None)
     return env
 
@@ -66,7 +67,14 @@ def test_identity_and_names(tmp):
                   "--session", "zzzzzz-unknown", expect=2)
     check("non-whoami command never auto-enrols", missing["error"] == "not-enrolled")
     second = enroll(db, "bbbbbb-bob-session", "alice")
-    check("duplicate display name receives deterministic suffix", second["name"] == "alice-2")
+    check("duplicate display names are preserved", second["name"] == "alice"
+          and second["name_source"] == "manual")
+    ambiguous = run(db, "send", "--to", "alice", "--body", "x",
+                    "--session", "aaaaaa", expect=2)
+    check("duplicate display-name routing returns candidate cards",
+          ambiguous["error"] == "ambiguous-contact"
+          and {item["contact"] for item in ambiguous["candidates"]} == {"u1", "u2"}
+          and all("match_reason" in item for item in ambiguous["candidates"]))
     renamed = run(db, "name", "bob", "--session", "bbbbbb")
     check("contact can rename itself", renamed["name"] == "bob")
     contacts = run(db, "contacts", "--session", "aaaaaa")
@@ -121,6 +129,100 @@ def test_identity_concurrency_prefix_and_human(tmp):
     check("missing session never falls back to human identity",
           accidental.returncode == 2 and json.loads(accidental.stdout)["error"]
           == "session-required")
+
+
+def test_titles_search_and_resolution(tmp):
+    db = fresh(tmp, "titles-search")
+    fallback = run(db, "whoami", "--session", "aaaaaa-fallback")
+    check("missing explicit name and title uses a marked fallback",
+          fallback["name_source"] == "fallback")
+    promoted = run(db, "whoami", "--session", "aaaaaa-fallback",
+                   "--client-session-title", "Payments redesign")
+    check("first observed title upgrades fallback exactly once",
+          promoted["name"] == "Payments redesign"
+          and promoted["name_source"] == "title_seed")
+    frozen = run(db, "whoami", "--session", "aaaaaa-fallback",
+                 "--client-session-title", "Different task")
+    check("later title changes do not rename a title-seeded contact",
+          frozen["name"] == "Payments redesign" and frozen["session_title"] == "Different task")
+    manual = run(db, "whoami", "--session", "bbbbbb-manual", "--name", "Reviewer",
+                 "--client-session-title", "Secret task")
+    check("automatic title never overrides a manual name",
+          manual["name"] == "Reviewer" and manual["name_source"] == "manual")
+
+    for label in "ABCDEFGHIJK":
+        run(db, "whoami", "--session", "aaaaaa-fallback",
+            "--client-session-title", f"topic-{label}-unique")
+    old = run(db, "contacts", "--session", "bbbbbb-manual", "--find", "Different task")
+    kept = run(db, "contacts", "--session", "bbbbbb-manual", "--find", "topic-B-unique")
+    pruned = run(db, "contacts", "--session", "bbbbbb-manual", "--find", "topic-A-unique")
+    check("title search labels retained history and caps it at ten distinct titles",
+          old["contacts"] == [] and kept["contacts"][0]["match_reason"] == ["past_title"]
+          and pruned["contacts"] == [])
+
+    route_db = fresh(tmp, "routing")
+    enroll(route_db, "sender-session", "sender")
+    enroll(route_db, "target-b-session", "beta")
+    enroll(route_db, "target-c-session", "buddy-name")
+    run(route_db, "room", "create", "one", "--session", "sender", "--members", "u2")
+    run(route_db, "room", "alias", "one", "buddy", "--session", "target-b")
+    run(route_db, "room", "create", "two", "--session", "sender", "--members", "u2")
+    run(route_db, "room", "alias", "two", "buddy", "--session", "target-b")
+    unique_alias = run(route_db, "send", "--to", "buddy", "--session", "sender",
+                       "--body", "same target")
+    check("same alias across common rooms resolves only when all point to one contact",
+          unique_alias["sent"][0]["to_contact"] == "u2")
+    run(route_db, "room", "alias", "one", "buddy-name", "--session", "target-b")
+    cross_namespace = run(route_db, "send", "--to", "buddy-name", "--session", "sender",
+                          "--body", "must not guess", expect=2)
+    check("global name and common-room alias disagreement is ambiguous",
+          cross_namespace["error"] == "ambiguous-contact"
+          and {item["contact"] for item in cross_namespace["candidates"]} == {"u2", "u3"})
+    scoped = run(route_db, "send", "--to", "buddy-name", "--room", "one",
+                 "--session", "sender", "--body", "room context")
+    check("explicit room context resolves a DM alias without posting to the room",
+          scoped["sent"][0]["to_contact"] == "u2")
+    found = run(route_db, "contacts", "--session", "sender", "--find", "buddy-name")
+    check("fuzzy directory search is read-only and explains every match",
+          {item["contact"] for item in found["contacts"]} == {"u2", "u3"}
+          and all(item["match_reason"] for item in found["contacts"]))
+
+
+def test_metadata_collectors_and_help(tmp):
+    from agent_bus.metadata import session_title
+
+    codex_home = os.path.join(tmp, "codex-home")
+    os.makedirs(codex_home)
+    with open(os.path.join(codex_home, "session_index.jsonl"), "w", encoding="utf-8") as stream:
+        stream.write(json.dumps({"id": "exact-session", "title": "Indexed title"}) + "\n")
+        stream.write(json.dumps({"id": "other-session", "title": "Wrong title"}) + "\n")
+    old_codex_home = os.environ.get("CODEX_HOME")
+    os.environ["CODEX_HOME"] = codex_home
+    try:
+        check("Codex title lookup requires an exact session-index match",
+              session_title("codex", "exact-session") == "Indexed title"
+              and session_title("codex", "exact") is None)
+    finally:
+        if old_codex_home is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = old_codex_home
+    transcript = os.path.join(tmp, "claude.jsonl")
+    with open(transcript, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps({"type": "ai-title", "title": "AI title"}) + "\n")
+        stream.write(json.dumps({"type": "custom-title", "customTitle": "Custom title"}) + "\n")
+    check("Claude title lookup prefers the last exact transcript title event",
+          session_title("claude", "unused", transcript) == "Custom title")
+
+    help_text = subprocess.run([sys.executable, BUS, "--help"], env=clean_env(),
+                               capture_output=True, text=True, encoding="utf-8").stdout
+    send_help = subprocess.run([sys.executable, BUS, "send", "--help"], env=clean_env(),
+                               capture_output=True, text=True, encoding="utf-8").stdout
+    check("top-level help groups canonical commands and hides compatibility commands",
+          all(label in help_text for label in ("Daily", "Rooms", "Identity", "Maintenance"))
+          and all(name not in help_text for name in ("register", " leave", " quit", " mark-read")))
+    check("legacy routing parameters stay functional but hidden from command help",
+          "--from" not in send_help and "--project" not in send_help)
 
 
 def test_legacy_compatibility(tmp):
@@ -259,9 +361,15 @@ def test_rooms_mentions_reads_and_follow(tmp):
     check("forced room leave records abandonment", forced["left"] and forced["abandoned"] >= 1)
     archived = run(db, "room", "archive", "team", "--session", "aaaaaa")
     check("peer member may archive room", archived["archived"])
-    blocked = run(db, "post", "--room", "team", "--session", "aaaaaa",
+    blocked = run(db, "post", "--room", "r1", "--session", "aaaaaa",
                   "--body", "late", expect=2)
     check("archived room is read-only", blocked["error"] == "room-archived")
+    replacement = run(db, "room", "create", "team", "--session", "aaaaaa")
+    old_room = run(db, "room", "info", "r1", "--session", "aaaaaa")
+    active_room = run(db, "room", "info", "team", "--session", "aaaaaa")
+    check("archived rooms release their name and remain addressable only by rN",
+          replacement["room"] == "r2" and old_room["archived"]
+          and active_room["room"] == "r2" and not active_room["archived"])
 
 
 def test_room_resolution_and_follow_edges(tmp):
@@ -273,12 +381,14 @@ def test_room_resolution_and_follow_edges(tmp):
     run(db, "room", "create", "team", "--session", "aaaaaa", "--members", "u3")
     drain_and_ack(db, "cccccc")
     run(db, "room", "alias", "team", "bob", "--session", "aaaaaa")
-    conflict = run(db, "room", "add", "team", "u2", "--session", "aaaaaa", expect=2)
-    check("room add rejects display-name versus alias conflict",
-          conflict["error"] == "room-update-failed")
-    run(db, "room", "alias", "team", "lead", "--session", "aaaaaa")
-    run(db, "room", "add", "team", "u2", "--session", "aaaaaa")
+    added = run(db, "room", "add", "team", "u2", "--session", "aaaaaa")
     drain_and_ack(db, "bbbbbb")
+    alias_wins = run(db, "post", "--room", "team", "--session", "cccccc",
+                     "--body", "scoped", "--mention", "bob")
+    check("room alias may equal a display name and wins in explicit room context",
+          added["added"] == "u2" and alias_wins["mentions"] == ["u1"])
+    drain_and_ack(db, "aaaaaa")
+    run(db, "room", "alias", "team", "lead", "--session", "aaaaaa")
     run(db, "room", "alias", "team", "userOutside", "--session", "bbbbbb")
     alias_post = run(db, "post", "--room", "team", "--session", "aaaaaa",
                      "--body", "alias wins", "--mention", "userOutside")
@@ -408,6 +518,70 @@ def create_legacy_db(path):
     conn.close()
 
 
+def create_schema4_db(path):
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE contacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,
+            display_name TEXT NOT NULL,name_key TEXT NOT NULL,harness TEXT,cwd_label TEXT,
+            created REAL NOT NULL,last_seen REAL NOT NULL,retired_at REAL);
+        CREATE UNIQUE INDEX active_contact_name
+            ON contacts(name_key) WHERE retired_at IS NULL;
+        CREATE TABLE rooms (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,
+            name_key TEXT NOT NULL UNIQUE,created_by INTEGER NOT NULL REFERENCES contacts(id),
+            created REAL NOT NULL,archived_at REAL);
+        CREATE TABLE room_members (
+            room_id INTEGER NOT NULL REFERENCES rooms(id),
+            contact_id INTEGER NOT NULL REFERENCES contacts(id),alias TEXT,alias_key TEXT,
+            follow_all INTEGER NOT NULL DEFAULT 0,last_read_post_id INTEGER NOT NULL DEFAULT 0,
+            joined_at REAL NOT NULL,left_at REAL,PRIMARY KEY(room_id,contact_id));
+        CREATE UNIQUE INDEX active_room_alias ON room_members(room_id,alias_key)
+            WHERE alias_key IS NOT NULL AND left_at IS NULL;
+        PRAGMA user_version=4;
+    """)
+    t = time.time()
+    conn.execute("INSERT INTO contacts VALUES(1,'agent','worker','worker',NULL,NULL,?,?,NULL)",
+                 (t, t))
+    conn.execute("INSERT INTO contacts VALUES(2,'agent','worker@other','worker@other',NULL,NULL,?,?,NULL)",
+                 (t, t))
+    conn.execute("INSERT INTO rooms VALUES(1,'demo','demo',1,?,?)", (t, t))
+    conn.execute("INSERT INTO rooms VALUES(2,'other','other',2,?,NULL)", (t,))
+    conn.execute("INSERT INTO room_members(room_id,contact_id,alias,alias_key,joined_at) "
+                 "VALUES(1,1,'worker','worker',?)", (t,))
+    conn.execute("INSERT INTO room_members(room_id,contact_id,alias,alias_key,joined_at) "
+                 "VALUES(2,2,'worker','worker',?)", (t,))
+    conn.commit()
+    conn.close()
+
+
+def test_schema5_in_place_migration(tmp):
+    from agent_bus.db import connect
+
+    path = fresh(tmp, "schema4-live")
+    create_schema4_db(path)
+    conn = connect(path)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        contacts = conn.execute(
+            "SELECT display_name,name_source FROM contacts ORDER BY id").fetchall()
+        index_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='active_room_name'"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO rooms(name,name_key,created_by,created) VALUES('demo','demo',1,?)",
+            (time.time(),),
+        )
+        conn.commit()
+        check("schema 4 upgrades atomically to schema 5 with duplicate original role names",
+              version == 5 and [row["display_name"] for row in contacts] == ["worker", "worker"]
+              and all(row["name_source"] == "manual" for row in contacts))
+        check("schema 5 room-name uniqueness is partial over unarchived rooms",
+              "WHERE archived_at IS NULL" in index_sql)
+    finally:
+        conn.close()
+
+
 def test_legacy_import_and_schema_guards(tmp):
     source = fresh(tmp, "schema3")
     target = fresh(tmp, "schema4")
@@ -516,7 +690,7 @@ def test_remote_roundtrip(tmp):
                 raise AssertionError(server.stderr.read())
             try:
                 with urllib.request.urlopen(url + "/v1/health", timeout=0.1) as response:
-                    if json.loads(response.read())["protocol"] == 5:
+                    if json.loads(response.read())["protocol"] == 6:
                         break
             except Exception:
                 time.sleep(0.03)
@@ -543,7 +717,9 @@ def test_remote_roundtrip(tmp):
         check("remote read auto-confirms mark-read after bytes", read["mark_read_ack"]["ok"])
         state = remote("rooms", "--session", "bbbbbb")
         check("remote mark-read makes unread zero", state["rooms"][0]["unread"] == 0)
-        remote("send", "--to", "bob", "--session", "aaaaaa", "--body", "request")
+        idle_send = remote("send", "--to", "bob", "--session", "aaaaaa", "--body", "request")
+        check("send reports a persisted-message advisory when no recv wait is active",
+              "persisted" in idle_send["delivery_hint"])
         message = remote("recv", "--session", "bbbbbb", "--all")["messages"][-1]
         check("remote recv reports post-auto-ACK delivery state",
               message["delivery"]["state"] == "acked"
@@ -551,6 +727,32 @@ def test_remote_roundtrip(tmp):
               and "ack_hint" not in message["delivery"])
         debt = remote("owed", "--session", "bbbbbb")
         check("remote recv auto-ACKs contact inbox", any(item["id"] == message["id"] for item in debt["owed"]))
+        remote("send", "--to", "u1", "--session", "bbbbbb-remote", "--reply-to",
+               message["id"], "--body", "done")
+
+        waiter = subprocess.Popen(
+            [sys.executable, BUS, "recv", "--session", "bbbbbb-remote", "--wait",
+             "--all", "--timeout", "5"], env=remote_env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        active = False
+        for _ in range(50):
+            cards = remote("contacts", "--session", "aaaaaa-remote")["contacts"]
+            bob = next(item for item in cards if item["contact"] == "u2")
+            if bob["wait_active"]:
+                active = True
+                break
+            time.sleep(0.05)
+        check("daemon parent exposes locked active-wait counts", active)
+        active_send = remote("send", "--to", "u2", "--session", "aaaaaa-remote",
+                             "--body", "wake", "--notify")
+        stdout, stderr = waiter.communicate(timeout=8)
+        check("send omits the idle advisory while a wait snapshot is active",
+              "delivery_hint" not in active_send and waiter.returncode == 0
+              and not stderr and json.loads(stdout)["messages"])
+        ended_cards = remote("contacts", "--session", "aaaaaa-remote")["contacts"]
+        ended_bob = next(item for item in ended_cards if item["contact"] == "u2")
+        check("daemon records an advisory last-wait-ended timestamp",
+              not ended_bob["wait_active"] and ended_bob["last_wait_ended_at"] is not None)
     finally:
         server.terminate()
         try:
@@ -564,12 +766,15 @@ def main():
         for test in (
             test_identity_and_names,
             test_identity_concurrency_prefix_and_human,
+            test_titles_search_and_resolution,
+            test_metadata_collectors_and_help,
             test_legacy_compatibility,
             test_delivery_and_debts,
             test_rooms_mentions_reads_and_follow,
             test_room_resolution_and_follow_edges,
             test_claim_retire_and_eject,
             test_claim_fences_inflight_wait,
+            test_schema5_in_place_migration,
             test_legacy_import_and_schema_guards,
             test_hooks_setup_and_gc,
             test_remote_roundtrip,

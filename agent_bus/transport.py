@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -336,6 +337,10 @@ def _remote_command(args, raw_argv):
         argv = _replace_option(argv, "--from", args.sender)
     argv = _replace_option(argv, "--client-harness", args.client_harness)
     argv = _replace_option(argv, "--client-cwd-label", args.client_cwd_label)
+    if getattr(args, "client_machine_name", None):
+        argv = _replace_option(argv, "--client-machine-name", args.client_machine_name)
+    if getattr(args, "client_session_title", None):
+        argv = _replace_option(argv, "--client-session-title", args.client_session_title)
     uploads = []
     max_bytes = int(float(os.environ.get("BUS_MAX_ATTACHMENT_MB", "64")) * 1024 * 1024)
     for i in _attachment_value_indices(argv):
@@ -356,6 +361,17 @@ def _remote_command(args, raw_argv):
     stdin_text = ""
     if args.cmd == "hook-context" and not sys.stdin.isatty():
         stdin_text = sys.stdin.read()
+        try:
+            hook_payload = json.loads(stdin_text) if stdin_text.strip() else {}
+        except json.JSONDecodeError:
+            hook_payload = {}
+        transcript_path = hook_payload.get("transcript_path") if isinstance(hook_payload, dict) else None
+        hook_session = hook_payload.get("session_id") if isinstance(hook_payload, dict) else None
+        if transcript_path and hook_session:
+            from .metadata import session_title
+            discovered = session_title(args.client_harness, hook_session, transcript_path)
+            if discovered:
+                argv = _replace_option(argv, "--client-session-title", discovered)
     sliced_recv = args.cmd == "recv" and args.wait
     deadline = time.monotonic() + max(0.0, args.timeout) if sliced_recv else None
     client_slice = max(0.1, float(os.environ.get(
@@ -442,6 +458,50 @@ remote_command = _remote_command
 class _BusHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def begin_wait(self, session):
+        from .identity import binding_matches
+        conn = connect(self.db_path)
+        try:
+            matches = binding_matches(conn, session, active_only=True)
+            binding = ((matches[0]["binding_id"], matches[0]["contact_id"])
+                       if len(matches) == 1 else None)
+        finally:
+            conn.close()
+        if binding is not None:
+            binding_id, contact_id = binding
+            with self.presence_lock:
+                self.wait_counts[binding_id] = self.wait_counts.get(binding_id, 0) + 1
+                self.wait_contacts[binding_id] = contact_id
+        return binding
+
+    def end_wait(self, binding):
+        if binding is None:
+            return
+        binding_id, contact_id = binding
+        with self.presence_lock:
+            count = self.wait_counts.get(binding_id, 0)
+            if count <= 1:
+                self.wait_counts.pop(binding_id, None)
+                self.wait_contacts.pop(binding_id, None)
+            else:
+                self.wait_counts[binding_id] = count - 1
+            self.last_wait_ended[contact_id] = _now()
+
+    def presence_snapshot(self):
+        with self.presence_lock:
+            active_contacts = {
+                self.wait_contacts[binding_id]
+                for binding_id, count in self.wait_counts.items() if count > 0
+            }
+            ids = active_contacts | set(self.last_wait_ended)
+            return {
+                str(contact_id): {
+                    "wait_active": contact_id in active_contacts,
+                    "last_wait_ended_at": self.last_wait_ended.get(contact_id),
+                }
+                for contact_id in ids
+            }
 
 
 class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -604,10 +664,18 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                 env["BUS_REMOTE_EXECUTION"] = "1"
                 env["BUS_DB"] = self.server.db_path
                 env["PYTHONUTF8"] = "1"
-                proc = subprocess.run(
-                    [sys.executable, "-m", "agent_bus.cli", *[str(x) for x in argv]],
-                    input=request.get("stdin") or "", capture_output=True, text=True,
-                    encoding="utf-8", env=env, timeout=self.server.command_timeout)
+                wait_contact = None
+                if command == "recv" and parsed.wait:
+                    wait_contact = self.server.begin_wait(getattr(parsed, "session", None))
+                env["BUS_PRESENCE_SNAPSHOT"] = json.dumps(
+                    self.server.presence_snapshot(), ensure_ascii=False)
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "agent_bus.cli", *[str(x) for x in argv]],
+                        input=request.get("stdin") or "", capture_output=True, text=True,
+                        encoding="utf-8", env=env, timeout=self.server.command_timeout)
+                finally:
+                    self.server.end_wait(wait_contact)
             self._json(200, {"code": proc.returncode, "stdout": proc.stdout,
                              "stderr": proc.stderr})
         except subprocess.TimeoutExpired:
@@ -645,6 +713,10 @@ def cmd_serve(args):
         args.recv_slice, max(0.1, args.command_timeout - 1.0)))
     server.max_request_bytes = int(args.max_request_mb * 1024 * 1024)
     server.verbose = args.verbose
+    server.presence_lock = threading.Lock()
+    server.wait_counts = {}
+    server.wait_contacts = {}
+    server.last_wait_ended = {}
     scheme = "http"
     if args.tls_cert or args.tls_key:
         if not (args.tls_cert and args.tls_key):

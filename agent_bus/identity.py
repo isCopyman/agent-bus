@@ -1,9 +1,11 @@
 """Contact identity, bindings, naming, claims, and legacy enrollment."""
 
+import json
 import os
 import re
 import sqlite3
 import time
+import unicodedata
 
 MIN_SESSION_PREFIX = 6
 
@@ -24,7 +26,7 @@ def name_key(value):
         raise ValueError("name must not be empty")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ValueError("name must not contain control characters")
-    return value, value.casefold()
+    return value, unicodedata.normalize("NFKC", value).casefold()
 
 
 def validate_public_name(value, kind="name"):
@@ -88,26 +90,12 @@ def require_contact(conn, args):
 def public_contact(row):
     contact_id = row["contact_id"] if "contact_id" in row.keys() else row["id"]
     return {"contact": f"u{contact_id}", "name": row["display_name"],
+            "name_source": row["name_source"],
             "kind": row["kind"], "harness": row["harness"],
+            "machine": row["machine_name"], "session_title": row["session_title"],
+            "title_observed_at": row["title_observed_at"],
             "cwd": row["cwd_label"], "last_activity_at": row["last_seen"],
             "retired": row["retired_at"] is not None}
-
-
-def _unique_name(conn, desired, exclude=None):
-    desired, _ = validate_public_name(desired, "display name")
-    candidate = desired
-    suffix = 2
-    while True:
-        _, key = name_key(candidate)
-        sql = "SELECT id FROM contacts WHERE name_key=? AND retired_at IS NULL"
-        params = [key]
-        if exclude is not None:
-            sql += " AND id!=?"
-            params.append(exclude)
-        if conn.execute(sql, params).fetchone() is None:
-            return candidate, key
-        candidate = f"{desired}-{suffix}"
-        suffix += 1
 
 
 def _default_name(args):
@@ -134,23 +122,102 @@ def enroll(conn, args, desired_name=None, kind="agent"):
         conn.rollback()
         return None, {"ok": False, "error": "session-released",
                       "hint": "use an authorized claim to recover the old contact"}
-    display, key = _unique_name(conn, desired_name or _default_name(args))
+    title = getattr(args, "client_session_title", None)
+    if title:
+        try:
+            title, _ = name_key(title)
+        except ValueError:
+            title = None
+    if desired_name:
+        source = "manual"
+        initial = desired_name
+    elif title:
+        try:
+            validate_public_name(title, "display name")
+            source = "title_seed"
+            initial = title
+        except ValueError:
+            source = "fallback"
+            initial = _default_name(args)
+    else:
+        source = "fallback"
+        initial = _default_name(args)
+    display, key = validate_public_name(initial, "display name")
     t = now()
     cur = conn.execute(
-        "INSERT INTO contacts(kind,display_name,name_key,harness,cwd_label,created,last_seen) "
-        "VALUES(?,?,?,?,?,?,?)",
-        (kind, display, key, getattr(args, "client_harness", None),
-         getattr(args, "client_cwd_label", None), t, t))
+        "INSERT INTO contacts(kind,display_name,name_key,name_source,harness,machine_name,"
+        "cwd_label,session_title,title_observed_at,created,last_seen) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (kind, display, key, source, getattr(args, "client_harness", None),
+         getattr(args, "client_machine_name", None), getattr(args, "client_cwd_label", None),
+         title, t if title else None, t, t))
     contact_id = cur.lastrowid
     binding = conn.execute(
         "INSERT INTO contact_bindings(credential,contact_id,bound_at) VALUES(?,?,?)",
         (supplied, contact_id, t))
+    if title:
+        _record_title(conn, contact_id, title, t)
     conn.commit()
     row = conn.execute(
         "SELECT b.id AS binding_id,b.credential,b.contact_id,b.bound_at,b.released_at,"
         "b.release_reason,c.* FROM contact_bindings b JOIN contacts c ON c.id=b.contact_id "
         "WHERE b.id=?", (binding.lastrowid,)).fetchone()
     return row, None
+
+
+def _record_title(conn, contact_id, title, observed_at=None):
+    if not title or not title.strip():
+        return
+    try:
+        title, key = name_key(title)
+    except ValueError:
+        return
+    observed_at = observed_at or now()
+    conn.execute(
+        "INSERT INTO contact_title_history(contact_id,title,title_key,observed_at) "
+        "VALUES(?,?,?,?) ON CONFLICT(contact_id,title_key) DO UPDATE SET "
+        "title=excluded.title,observed_at=excluded.observed_at",
+        (contact_id, title, key, observed_at),
+    )
+    conn.execute(
+        "DELETE FROM contact_title_history WHERE contact_id=? AND title_key NOT IN "
+        "(SELECT title_key FROM contact_title_history WHERE contact_id=? "
+        "ORDER BY observed_at DESC,title_key DESC LIMIT 10)",
+        (contact_id, contact_id),
+    )
+
+
+def _refresh_metadata(conn, row, args):
+    title = getattr(args, "client_session_title", None)
+    t = now()
+    updates = {
+        "harness": getattr(args, "client_harness", None),
+        "machine_name": getattr(args, "client_machine_name", None),
+        "cwd_label": getattr(args, "client_cwd_label", None),
+    }
+    if title:
+        try:
+            title, _ = name_key(title)
+        except ValueError:
+            title = None
+    if title:
+        updates.update({"session_title": title, "title_observed_at": t})
+        _record_title(conn, row["contact_id"], title, t)
+        if row["name_source"] == "fallback":
+            try:
+                display, key = validate_public_name(title, "display name")
+            except ValueError:
+                pass
+            else:
+                updates.update({"display_name": display, "name_key": key,
+                                "name_source": "title_seed"})
+    assignments = ",".join(f"{column}=?" for column in updates)
+    conn.execute(f"UPDATE contacts SET {assignments} WHERE id=?",
+                 [*updates.values(), row["contact_id"]])
+    return conn.execute(
+        "SELECT b.id AS binding_id,b.credential,b.contact_id,b.bound_at,b.released_at,"
+        "b.release_reason,c.* FROM contact_bindings b JOIN contacts c ON c.id=b.contact_id "
+        "WHERE b.id=?", (row["binding_id"],)).fetchone()
 
 
 def cmd_whoami(conn, args):
@@ -162,6 +229,7 @@ def cmd_whoami(conn, args):
         enrolled = error is None
     if error:
         return error
+    row = _refresh_metadata(conn, row, args)
     conn.commit()
     return {"ok": True, "enrolled": enrolled, **public_contact(row), "binding": "active"}
 
@@ -171,23 +239,57 @@ def cmd_name(conn, args):
     if error:
         return error
     try:
-        display, key = _unique_name(conn, args.new_name, actor["contact_id"])
+        display, key = validate_public_name(args.new_name, "display name")
     except ValueError as exc:
         conn.rollback()
         return {"ok": False, "error": "bad-name", "detail": str(exc)}
-    alias_clash = conn.execute(
-        "SELECT 1 FROM room_members mine JOIN room_members other ON other.room_id=mine.room_id "
-        "WHERE mine.contact_id=? AND mine.left_at IS NULL AND other.contact_id!=? "
-        "AND other.left_at IS NULL AND other.alias_key=? LIMIT 1",
-        (actor["contact_id"], actor["contact_id"], key)).fetchone()
-    if alias_clash:
-        conn.rollback()
-        return {"ok": False, "error": "name-alias-conflict",
-                "detail": "display name conflicts with another member alias"}
-    conn.execute("UPDATE contacts SET display_name=?,name_key=? WHERE id=?",
+    conn.execute("UPDATE contacts SET display_name=?,name_key=?,name_source='manual' WHERE id=?",
                  (display, key, actor["contact_id"]))
     conn.commit()
     return {"ok": True, "contact": f"u{actor['contact_id']}", "name": display}
+
+
+def _presence_snapshot():
+    try:
+        value = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
+        return value if isinstance(value, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _common_rooms(conn, actor_id, contact_id):
+    if actor_id is None:
+        return []
+    rows = conn.execute(
+        "SELECT r.id,r.name,theirs.alias FROM room_members mine "
+        "JOIN room_members theirs ON theirs.room_id=mine.room_id "
+        "JOIN rooms r ON r.id=mine.room_id "
+        "WHERE mine.contact_id=? AND theirs.contact_id=? "
+        "AND mine.left_at IS NULL AND theirs.left_at IS NULL ORDER BY r.id",
+        (actor_id, contact_id),
+    ).fetchall()
+    return [{"room": f"r{row['id']}", "name": row["name"], "alias": row["alias"]}
+            for row in rows]
+
+
+def contact_card(conn, row, actor_id=None, match_reason=None):
+    card = public_contact(row)
+    contact_id = row["contact_id"] if "contact_id" in row.keys() else row["id"]
+    card["created_at"] = row["created"]
+    card["common_rooms"] = _common_rooms(conn, actor_id, contact_id)
+    binding = conn.execute(
+        "SELECT 1 FROM contact_bindings WHERE contact_id=? AND released_at IS NULL",
+        (contact_id,),
+    ).fetchone()
+    card["binding"] = "active" if binding else "released"
+    if row["retired_at"] is not None:
+        card["binding"] = "retired"
+    presence = _presence_snapshot().get(str(contact_id), {})
+    card["wait_active"] = bool(presence.get("wait_active", False))
+    card["last_wait_ended_at"] = presence.get("last_wait_ended_at")
+    if match_reason:
+        card["match_reason"] = sorted(set(match_reason))
+    return card
 
 
 def cmd_contacts(conn, args):
@@ -206,13 +308,65 @@ def cmd_contacts(conn, args):
         conn.commit()
         return {"ok": True, "contact": f"u{contact_id}",
                 "history": [dict(row) for row in audit]}
-    rows = conn.execute("SELECT * FROM contacts ORDER BY id").fetchall()
+    include_retired = bool(getattr(args, "all", False))
+    rows = conn.execute(
+        "SELECT * FROM contacts " + ("" if include_retired else "WHERE retired_at IS NULL ")
+        + "ORDER BY id"
+    ).fetchall()
+    query = getattr(args, "find", None)
+    if query:
+        try:
+            _, query_key = name_key(query)
+        except ValueError as exc:
+            conn.rollback()
+            return {"ok": False, "error": "bad-query", "detail": str(exc)}
+        matches = []
+        for row in rows:
+            reasons = []
+            current_title_key = None
+            if query_key in row["name_key"]:
+                reasons.append("name")
+            if row["session_title"]:
+                _, current_title_key = name_key(row["session_title"])
+                if query_key in current_title_key:
+                    reasons.append("session_title")
+            past = conn.execute(
+                "SELECT title FROM contact_title_history WHERE contact_id=? "
+                "AND instr(title_key,?)>0 AND (? IS NULL OR title_key!=?) "
+                "ORDER BY observed_at DESC",
+                (row["id"], query_key, current_title_key, current_title_key),
+            ).fetchall()
+            if past:
+                reasons.append("past_title")
+            aliases = conn.execute(
+                "SELECT r.id FROM room_members m JOIN rooms r ON r.id=m.room_id "
+                "WHERE m.contact_id=? AND m.left_at IS NULL AND m.alias_key IS NOT NULL "
+                "AND instr(m.alias_key,?)>0 ORDER BY r.id",
+                (row["id"], query_key),
+            ).fetchall()
+            reasons.extend(f"room_alias:r{alias['id']}" for alias in aliases)
+            if reasons:
+                matches.append(contact_card(conn, row, actor["contact_id"], reasons))
+        conn.commit()
+        return {"ok": True, "self": f"u{actor['contact_id']}",
+                "query": query, "contacts": matches}
     conn.commit()
     return {"ok": True, "self": f"u{actor['contact_id']}",
-            "contacts": [public_contact(row) for row in rows]}
+            "contacts": [contact_card(conn, row, actor["contact_id"]) for row in rows]}
 
 
-def resolve_contact(conn, token, room_name=None, active_only=True):
+def _resolution_error(conn, token, actor_id, rows, reasons, unknown=False):
+    by_id = {row["id"]: row for row in rows}
+    return {
+        "ok": False,
+        "error": "unknown-contact" if unknown else "ambiguous-contact",
+        "target": token,
+        "candidates": [contact_card(conn, row, actor_id, reasons.get(row["id"], []))
+                       for row in by_id.values()],
+    }
+
+
+def resolve_contact(conn, token, room_name=None, active_only=True, actor_id=None):
     token = (token or "").strip()
     match = _CONTACT_RE.fullmatch(token)
     retired = "AND c.retired_at IS NULL" if active_only else ""
@@ -225,23 +379,50 @@ def resolve_contact(conn, token, room_name=None, active_only=True):
     except ValueError as exc:
         return None, {"ok": False, "error": "bad-target", "detail": str(exc)}
     if room_name:
-        _, room_key = name_key(room_name)
-        rows = conn.execute(
-            "SELECT c.* FROM rooms r JOIN room_members m ON m.room_id=r.id "
-            "JOIN contacts c ON c.id=m.contact_id "
-            "WHERE r.name_key=? AND m.left_at IS NULL AND m.alias_key=? " + retired,
-            (room_key, key)).fetchall()
-        if len(rows) == 1:
-            return rows[0], None
-        if len(rows) > 1:
-            return None, {"ok": False, "error": "ambiguous-contact", "target": token}
-    rows = conn.execute("SELECT c.* FROM contacts c WHERE c.name_key=? " + retired,
-                        (key,)).fetchall()
-    if len(rows) == 1:
-        return rows[0], None
-    return None, {"ok": False,
-                  "error": "ambiguous-contact" if rows else "unknown-contact",
-                  "target": token}
+        room = find_room(conn, room_name, active_only=True)
+        if not room:
+            return None, {"ok": False, "error": "unknown-room", "room": room_name}
+        if actor_id is not None:
+            mine = membership(conn, room["id"], actor_id)
+            if not mine or mine["left_at"] is not None:
+                return None, {"ok": False, "error": "not-room-member",
+                              "room": f"r{room['id']}"}
+        alias_rows = conn.execute(
+            "SELECT c.* FROM room_members m JOIN contacts c ON c.id=m.contact_id "
+            "WHERE m.room_id=? AND m.left_at IS NULL AND m.alias_key=? " + retired,
+            (room["id"], key)).fetchall()
+        if len(alias_rows) == 1:
+            return alias_rows[0], None
+
+    alias_rows = []
+    if room_name is None and actor_id is not None:
+        alias_rows = conn.execute(
+            "SELECT DISTINCT c.* FROM room_members mine "
+            "JOIN room_members theirs ON theirs.room_id=mine.room_id "
+            "JOIN contacts c ON c.id=theirs.contact_id "
+            "WHERE mine.contact_id=? AND mine.left_at IS NULL "
+            "AND theirs.left_at IS NULL AND theirs.alias_key=? " + retired,
+            (actor_id, key)).fetchall()
+    name_rows = conn.execute("SELECT c.* FROM contacts c WHERE c.name_key=? " + retired,
+                             (key,)).fetchall()
+    deterministic = []
+    if len(alias_rows) == 1:
+        deterministic.append(alias_rows[0]["id"])
+    if len(name_rows) == 1:
+        deterministic.append(name_rows[0]["id"])
+    if deterministic and len(set(deterministic)) == 1:
+        chosen = deterministic[0]
+        row = next(row for row in [*alias_rows, *name_rows] if row["id"] == chosen)
+        return row, None
+    all_rows = [*alias_rows, *name_rows]
+    if not all_rows:
+        return None, _resolution_error(conn, token, actor_id, [], {}, unknown=True)
+    reasons = {}
+    for row in alias_rows:
+        reasons.setdefault(row["id"], []).append("common_room_alias")
+    for row in name_rows:
+        reasons.setdefault(row["id"], []).append("name")
+    return None, _resolution_error(conn, token, actor_id, all_rows, reasons)
 
 
 def find_room(conn, token, active_only=False):
@@ -254,7 +435,8 @@ def find_room(conn, token, active_only=False):
             _, key = name_key(token)
         except ValueError:
             return None
-        row = conn.execute("SELECT * FROM rooms WHERE name_key=?", (key,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM rooms WHERE name_key=? AND archived_at IS NULL", (key,)).fetchone()
     if active_only and row is not None and row["archived_at"] is not None:
         return None
     return row
@@ -276,23 +458,9 @@ def membership(conn, room_id, contact_id):
 
 
 def join_room(conn, room, contact_id, alias=None):
-    contact = conn.execute("SELECT display_name,name_key FROM contacts WHERE id=?",
-                           (contact_id,)).fetchone()
-    display_clash = conn.execute(
-        "SELECT 1 FROM room_members WHERE room_id=? AND left_at IS NULL "
-        "AND alias_key=? AND contact_id!=? LIMIT 1",
-        (room["id"], contact["name_key"], contact_id)).fetchone()
-    if display_clash:
-        raise ValueError("display name conflicts with another member's alias")
     alias_display = alias_key = None
     if alias:
         alias_display, alias_key = validate_public_name(alias, "alias")
-        clash = conn.execute(
-            "SELECT c.id FROM room_members m JOIN contacts c ON c.id=m.contact_id "
-            "WHERE m.room_id=? AND m.left_at IS NULL AND c.name_key=? AND c.id!=?",
-            (room["id"], alias_key, contact_id)).fetchone()
-        if clash:
-            raise ValueError("alias conflicts with another member's display name")
     current = membership(conn, room["id"], contact_id)
     if current:
         if current["left_at"] is None:

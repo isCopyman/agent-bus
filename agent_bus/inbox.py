@@ -157,11 +157,13 @@ def cmd_send(conn, args):
                 "deprecated": "bus post --room <room> --mention all",
                 "detail": "broadcast cannot preserve shared room history"}
     target_token = args.to
-    target_room = getattr(args, "project", None)
+    target_room = getattr(args, "room", None) or getattr(args, "project", None)
     cross_project_address = bool(target_token and ":" in target_token)
     if cross_project_address:
         target_room, target_token = target_token.split(":", 1)
-    target, target_error = resolve_contact(conn, target_token, target_room)
+    target, target_error = resolve_contact(
+        conn, target_token, target_room,
+        actor_id=None if cross_project_address else actor["contact_id"])
     if target_error:
         conn.rollback()
         return target_error
@@ -188,9 +190,16 @@ def cmd_send(conn, args):
          needs_reply, args.reply_to, _now()),
     )
     conn.commit()
-    item = {"to": _contact_label(conn, target["id"], getattr(args, "project", None)),
+    item = {"to": _contact_label(conn, target["id"], target_room),
             "to_contact": f"u{target['id']}", "msgid": cur.lastrowid}
     out = {"ok": True, "sent": [item]}
+    try:
+        presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
+    except json.JSONDecodeError:
+        presence = {}
+    if not (presence.get(str(target["id"])) or {}).get("wait_active", False):
+        out["delivery_hint"] = (
+            "message persisted; recipient is not currently in recv wait and will see it on a later recv")
     if getattr(args, "project", None) or legacy_role or cross_project_address:
         out["deprecated"] = "bus send --to <uN|unique-name>"
     return out
