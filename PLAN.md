@@ -1,105 +1,83 @@
-# agent-bus 设计规划
+# agent-bus 0.5 设计规划
 
-状态：GUI-first 瘦架构已定稿，权威生命周期见
-[`docs/lifecycle-design.md`](docs/lifecycle-design.md)。
+状态：联系人、私聊、群聊模型已定稿。规范见
+[微信式模型设计](docs/wechat-model-design.zh-CN.md)，生命周期见
+[lifecycle-design](docs/lifecycle-design.md)。
 
 ## 1. 产品定位
 
-agent-bus 是一个跨 Windows、Docker、局域网和远程主机的**持久角色邮箱**：
+agent-bus 是跨 Windows、Docker、局域网和远程主机的持久协作总线：
 
 - 一个带 token 的 HTTP daemon 独占 SQLite；
-- 所有客户端使用同一 `bus` CLI/API；
-- `(project, role)` 是邮箱地址，session 是防误顶号凭证；
-- daemon 不托管 GUI agent，不猜在线、工作、掉线或死亡；
-- agent 在能执行时主动 `recv --wait --all` 批量取件。
+- 每个会话绑定一个稳定联系人 `uN`，会话更替不丢身份和历史；
+- 联系人之间使用持久私聊 inbox；
+- 群 `rN` 保存单份、追加式共享消息历史；
+- daemon 只报告可证明事实，不猜在线、工作、掉线或死亡；
+- GUI 会话自行执行 `recv --wait --all`，总线不承诺唤醒已经结束的回合。
 
-参考 CCCC 的单 daemon/统一控制面，但不采用 MCP、PTY/headless 进程托管、WebUI
-或复杂 agent 状态机。CCCC 能自动唤醒自己管理的 CLI 进程；本项目面对既有 GUI
-会话，只承诺消息持久化和恢复后拉取。
+## 2. 身份与恢复
 
-## 2. 最小对象
+首次 `whoami` 用完整当前 session ID 自动登记联系人；后续命令接受唯一的至少
+6 位前缀。数据库保存明文 session，仅用于同一 OS 信任边界内避免误顶号，不抵御
+同用户恶意进程。
 
-### 席位
+联系人名是显示与寻址入口，`uN` 是稳定无歧义地址。改名不改变 `uN`、私聊、群
+成员关系、游标或债务。新会话通过用户批准的 `claim` 接管已有联系人；接管只替换
+binding，并把未 ACK lease 放回队列。普通 `retire` 在存在未完成请求时拒绝，强制
+退休会明确弃置债务并通知请求方。
 
-```text
-(project, role) -> one session_id
-```
-
-- register 必须带完整当前 session；后续命令接受唯一的至少 6 位前缀；
-- 一个 session 只能绑定一个角色；
-- 沉默不回收席位；
-- `leave` 记录显式暂离但保留绑定；
-- `quit` 释放；`takeover/eject` 只能由用户明确授权；
-- `ls` 只报绑定、显式 leave、最近总线交互、pending/leased/owed 数量，不报
-  online/waiting/working/dead。
-
-### 角色邮箱
+## 3. 私聊 inbox
 
 ```text
-pending -> leased(attempts) -> ACKed
+pending -> leased(attempt) -> ACKed
                                |- notify -> terminal
-                               `- request -> owed -> reply-to -> terminal
+                               `- request -> owed -> structured reply -> terminal
 ```
 
-- send 必须先 SQLite commit 再成功；
-- pending 属于角色邮箱，不属于某个 session；同名继任者继承；
-- recv 原子 claim，短 lease 只覆盖响应/附件传输到 CLI；
-- CLI 完整收包后同步 ACK，ACK 不表示模型开始工作；
-- 未 ACK 超租后在下一次 recv 时惰性重投，稳定 msgid，attempts 增加；
-- ACKed 请求由 owed 保存到 reply-to；
-- 不做 working/progress/stalled、自动转派或后台 sweeper。
+- `send` 先 SQLite commit 再成功；
+- `recv` 原子领取短 lease，远程 CLI 收到完整正文和附件后才 ACK；
+- lease 超时后同一个 item ID 可重投，attempt 增加；
+- 私聊默认要求回复，`--notify` 是无需回复的 FYI；
+- ACK 只证明字节送达；需要回复的项目由 `owed` 追踪到结构化回复；
+- 不做 exactly-once 模型执行、自动转派或持久 working 状态。
 
-## 3. 接收模型
+## 4. 群聊
 
-`recv --wait --all` 是客户端持有的一次性批量 pull，不是持久 agent 状态：
+群消息只存一份。成员用 `read` 获取共享历史，远程读取在完整收包后才
+`mark-read`。新成员可以看到完整历史；归档群只读。
 
-```text
-agent 调用 recv --wait --all
-  -> 空邮箱：默认每 1 秒做一次 WAL/autocommit SELECT
-  -> 有候选：短条件 UPDATE 重验可领取谓词并 claim
-  -> 返回正文/附件，CLI 同步 ACK
-  -> 当前批消息、owed 提醒或超时后本次调用结束
-```
+文本里的 `@name` 没有协议含义。通知必须用 `--mention`；`--ask` 为每个被提及
+联系人建立独立回复债务；`--reply-to` 只建立引用关系，不隐式通知。关注群只产生
+可合并的新帖提示，不复制正文到每个人的 inbox。
 
-没有 wait 时不发生投递，消息安静地留在 pending。agent 下次醒来执行：
+## 5. 兼容迁移
 
-```text
-owed + 本批 messages -> 整体查看、处理/回复 -> 需要继续协作时再次 recv --wait --all
-```
+0.5 使用 protocol 5 / schema 4，不原地打开 schema 3 数据库。
+`bus import-legacy <old-db>` 只读导入旧库到空的新库：合并相同 session 身份、为每个
+旧 project 建群、把 role 变成群 alias、保留可映射消息 ID 与投递事实，并将未 ACK
+lease 重置为 pending。
 
-wait 应尽量作为 agent/UI 层的前台阻塞调用：当前回合必须保持打开，并持续轮询同一
-工具句柄直到返回。禁止在 wait 进程仍活跃时结束回合、把它当后台任务，或声称后台
-完成会自动唤醒模型。若运行时无法维持前台阻塞，返回用户前必须取消 wait；下次真实
-唤醒后再查 owed/inbox。只有 owed 时必须先处理，禁止立即重挂形成热循环。
+过渡期保留 `register`、`--project`、`--as/--from`、私聊投递命令与 `ls`；返回
+`deprecated` 替代方案。旧 broadcast 无法映射为共享群账本，明确报错并引导
+`post`；歧义的 `leave/quit` 引导到 `room leave` 或 `retire`。
 
-空轮询只读，不长期持有 SQLite 事务。未来若实测需要，可用 daemon 内存 condition
-替换轮询；它只是性能优化，不能新增持久 wait/在线状态，也不能改变客户端协议。
+## 6. 传输与部署
 
-## 4. 传输与部署
+- bearer token 是部署凭证，session 是联系人操作凭证；两者都不进入聊天或仓库；
+- Windows 本机默认 `127.0.0.1:7777`，Docker 通常用
+  `host.docker.internal`，远程优先 VPN 或 HTTPS；
+- live SQLite 与 blobs 只在 daemon 主机的本地文件系统；
+- 附件由 daemon 快照并以 SHA-256 校验，在接收端物化为本地路径；
+- client/daemon protocol 不一致时预检拒绝，升级后一起重启；
+- hook 只提供启动提示与 Stop 债务提醒，不是身份或正确性依赖。
 
-- Windows 本机默认 `http://127.0.0.1:7777`；
-- Docker Desktop 通常用 `host.docker.internal`；
-- LAN/远程使用同一 API，优先 VPN；不可信链路必须 HTTPS；
-- bearer token 是 daemon 部署凭证，session 是角色操作凭证；
-- token 内容放用户/系统级独立文件，`client.json` 只保存 URL/token 路径/CA；
-- live SQLite 绝不跨 Windows/Linux bind mount、SMB、NFS 或 SSHFS；
-- 附件经 daemon 快照、SHA-256 校验并下载为接收端本地路径；
-- client/daemon protocol 不匹配时在执行命令前双向拒绝，必须一起升级/重启。
+## 7. 验收门槛
 
-## 5. 明确接受的边界
-
-- 无法区分 GUI agent 在长任务、结束回合、断线或死亡；
-- 无法唤醒没有 wait 的任意 GUI 会话；
-- 不保证 exactly-once 模型执行；attempts/msgid 让重投可见；
-- force eject 与在途响应存在极小重复副作用窗口，下游需要 fencing 才能彻底解决；
-- ACK 后、模型读取前消失的 FYI 通知可能未被模型处理；请求仍由 owed 可追踪。
-
-## 6. 实施与验收
-
-1. schema v3：delivery lease、acked_at、attempts、abandoned_at；
-2. 客户端同步 auto-ACK、毒消息人工 ACK 出口；
-3. role mailbox 继承、quit/eject 保护和通知；
-4. fact-only ls、无 wait/liveness 持久状态；
-5. protocol v4 双向版本闸门；
-6. Windows daemon、HTTP、附件、身份冲突、重投、继任、Docker/远程配置回归测试；
-7. 只有出现真实负载证据时，才考虑用 condition 替代 1 秒轮询。
+1. 联系人登记、唯一前缀、改名、claim、retire/eject；
+2. 私聊 lease、ACK、重投、owed 与结构化回复；
+3. 群共享历史、mention/ask、游标、follow、leave/archive；
+4. schema 3 dry-run/import 与 future-schema 闸门；
+5. 旧命令兼容和明确迁移错误；
+6. 可选 hooks、skill 安装和 HTTP/附件字节确认；
+7. 模块边界清晰，不保留旧单文件角色邮箱实现；
+8. 全量回归、语法编译和 diff hygiene 通过，再由 opus-1、gpt-1 审查。

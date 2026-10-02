@@ -1,5 +1,9 @@
 # Agent-bus 生命周期：最小共识
 
+> 历史稿，仅记录 0.4 角色邮箱阶段的取舍。0.5 的权威规范是
+> [`lifecycle-design.md`](lifecycle-design.md) 与
+> [`wechat-model-design.zh-CN.md`](wechat-model-design.zh-CN.md)。
+
 本稿只保留能关闭机械可避免错误的机制。GUI agent 是否在长时间工作、已经结束回合、
 网络断开或进程死亡，本质上不可区分；系统不猜。
 

@@ -21,11 +21,11 @@ the daemon is the boundary that makes Windows/Linux/remote concurrency safe.
 There are two independent credentials:
 
 - The bearer token authorizes a runtime to reach this bus deployment.
-- `--session` authorizes an agent session to act as one project role. Register
+- `--session` authorizes an agent session to act as one stable contact. Enrol
   with the full current session id; later operations accept a unique prefix of
   at least six characters.
 
-Possession of the bearer token does not bypass role/session checks.
+Possession of the bearer token does not bypass contact/session checks.
 
 ## 1. Start the daemon owner
 
@@ -90,15 +90,15 @@ services:
       - C:/Users/example/.agent-bus/token:/run/secrets/agent-bus-token:ro
 ```
 
-Then verify the actual route before registering:
+Then verify the actual route before enrolling:
 
 ```bash
 bus client-config --url http://host.docker.internal:7777 \
   --token-file /run/secrets/agent-bus-token
 unset BUS_URL BUS_TOKEN BUS_TOKEN_FILE BUS_CA
 bus doctor
-bus register --as docker-coder --project demo --session <current-full-session-id>
-bus recv --as docker-coder --project demo --session <prefix> --wait --all --timeout 3600
+bus whoami --session <current-full-session-id>
+bus recv --session <prefix> --wait --all --timeout 3600
 ```
 
 `bus doctor` must report `"backend": "http"` and the expected daemon URL.
@@ -163,9 +163,9 @@ fragile than supervising SSH tunnels.
 
 ## 4. Commands and attachments
 
-The normal CLI is unchanged. Every client forwards these operations to the daemon:
-`register`, `ls`, `send`, `recv`, `ack`, `requeue`, `inbox`, `owed`, `leave`,
-`quit`, `eject`, `gc`, and `hook-context`.
+Every client forwards contact, inbox, room, lifecycle, GC, and hook operations
+to the daemon. Deprecated role/project commands are also forwarded during the
+0.5 transition.
 
 `recv --wait --all` is the recommended HTTP long-poll: it returns the current
 ready batch plus any `owed` reminders and preserves its requested timeout.
@@ -197,8 +197,8 @@ New runtime bootstrap checklist:
    add `--ca <runtime-ca-path>` for a private HTTPS CA.
 4. Unset BUS environment overrides and run `bus doctor`; confirm HTTP backend,
    URL, executable, and config path.
-5. From the project directory, pipe a disposable session-id JSON object to the
-   exact `bus hook-context --event session-start --project <project>` command
+5. From the working directory, pipe a disposable session-id JSON object to the
+   exact `bus hook-context --event session-start` command
    stored in the hook file. A successful manual command proves executable and
    network discovery, but not that the vendor currently dispatches hooks.
 
@@ -208,7 +208,7 @@ Choose extension scope explicitly in each runtime:
 bus setup --scope global
 bus setup --scope project
 bus setup --scope project --skill-path .skillshare/skills  # then skillshare sync
-bus setup --hooks --scope project --project demo
+bus setup --hooks --scope project
 bus setup --hooks --scope global
 ```
 
@@ -228,9 +228,9 @@ precedence is `BUS_TOKEN`, `BUS_TOKEN_FILE`, configured `token_file`, then the
 default `~/.agent-bus/token`. Clear stale environment overrides when diagnosing
 a mounted token file.
 
-Hooks are not an identity authority. Every role operation still requires the
+Hooks are not an identity authority. Every contact operation still requires the
 current `--session` credential. If a runtime does not dispatch SessionStart or
-Stop hooks, run `bus doctor` and `bus register` explicitly and follow the
+Stop hooks, run `bus doctor` and `bus whoami` explicitly and follow the
 installed `agent-bus` skill/AGENTS instructions. Transport, session locking,
 and messaging remain fully usable without hook delivery.
 
@@ -242,6 +242,7 @@ and messaging remain fully usable without hook delivery.
 | HTTP 401 / `unauthorized` | Client token file differs from the server token file. |
 | `network-unavailable` in Docker | Ensure the Windows listener uses `0.0.0.0`, then test `host.docker.internal:7777` and Windows Firewall. |
 | Client tries to use `--db` | Only `bus serve` owns SQLite; point the client at the daemon URL. |
-| `session-mismatch` | Use the latest session id for this runtime; a fork cannot reuse the parent's role. |
+| `not-enrolled` | Run `bus whoami` with the current full session id. |
+| `session-released` | The contact was claimed by a newer session; use the current session or an authorized claim. |
 | Attachment path is missing | Set a writable `BUS_DOWNLOAD_DIR`; the client verifies and materializes blobs there. |
 | Long poll ends around an hour | Re-run `recv --wait --all`; the transport is deliberately bounded and reconnectable. |
