@@ -469,6 +469,131 @@ def test_room_resolution_and_follow_edges(tmp):
           "truncated" in long_mention["body"] and "--around" in long_mention["body"])
 
 
+def test_room_history_search(tmp):
+    db = fresh(tmp, "room-search")
+    enroll(db, "aaaaaa-alice-search", "alice")
+    enroll(db, "bbbbbb-bob-search", "bob")
+    enroll(db, "cccccc-carol-search", "carol")
+    run(db, "room", "create", "alpha", "--session", "aaaaaa", "--members", "u2")
+    run(db, "room", "create", "archive", "--session", "aaaaaa", "--members", "u2")
+    run(db, "room", "create", "left", "--session", "aaaaaa", "--members", "u2")
+    drain_and_ack(db, "bbbbbb")
+
+    long_body = "prefix " + ("x" * 230) + " Needle_PCT% phrase " + ("y" * 230)
+    first = run(db, "post", "--room", "alpha", "--session", "aaaaaa",
+                "--body", long_body)
+    second = run(db, "post", "--room", "alpha", "--session", "bbbbbb",
+                 "--body", "alpha second exact 100% _value", "--reply-to", first["post"])
+    third = run(db, "post", "--room", "alpha", "--session", "aaaaaa",
+                "--body", "other latest needle_pct% phrase")
+    archived = run(db, "post", "--room", "archive", "--session", "aaaaaa",
+                   "--body", "archived needle_pct% phrase")
+    left = run(db, "post", "--room", "left", "--session", "aaaaaa",
+               "--body", "left needle_pct% phrase")
+    run(db, "room", "archive", "archive", "--session", "aaaaaa")
+    run(db, "room", "leave", "left", "--session", "bbbbbb")
+
+    attachment_path = os.path.join(tmp, "证据_100%_Q1.txt")
+    with open(attachment_path, "w", encoding="utf-8") as stream:
+        stream.write("attachment body is deliberately not indexed")
+    attachment_post = run(db, "post", "--room", "alpha", "--session", "aaaaaa",
+                          "--body", "filename-only hit", "--attach", attachment_path)
+    ask = run(db, "post", "--room", "alpha", "--session", "aaaaaa",
+              "--body", "debt sentinel", "--mention", "u2", "--ask")
+    drain_and_ack(db, "bbbbbb")
+    run(db, "send", "--to", "u2", "--session", "aaaaaa", "--body", "needle-private")
+
+    conn = sqlite3.connect(db)
+    conn.executemany("UPDATE room_posts SET created=? WHERE id=?", [
+        (100, first["post"]), (200, second["post"]), (300, third["post"]),
+        (400, archived["post"]), (500, left["post"]),
+        (600, attachment_post["post"]), (700, ask["post"]),
+    ])
+    before_cursor = conn.execute(
+        "SELECT last_read_post_id FROM room_members WHERE room_id=1 AND contact_id=2"
+    ).fetchone()[0]
+    conn.commit()
+    conn.close()
+    owed_before = [item["id"] for item in run(db, "owed", "--session", "bbbbbb")["owed"]]
+
+    page = run(db, "read", "--search", "needle_pct%", "phrase", "--session", "bbbbbb",
+               "--limit", "2")
+    check("cross-room search returns newest current memberships including archived rooms",
+          [hit["post"] for hit in page["hits"]] == [archived["post"], third["post"]]
+          and page["hits"][0]["archived"] and not page["hits"][1]["archived"]
+          and page["next_before_hit"] == third["post"])
+    next_page = run(db, "read", "--search", "needle_pct%", "phrase",
+                    "--before-hit", third["post"], "--session", "bbbbbb")
+    check("search pagination uses the globally unique post id and excludes rooms already left",
+          [hit["post"] for hit in next_page["hits"]] == [first["post"]]
+          and left["post"] not in [hit["post"] for hit in page["hits"] + next_page["hits"]])
+
+    literal = run(db, "read", "--search", "Needle_PCT%", "--room", "alpha",
+                  "--session", "bbbbbb")
+    first_hit = next(hit for hit in literal["hits"] if hit["post"] == first["post"])
+    check("LIKE wildcards are escaped and snippets expose character offsets and truncation",
+          {hit["post"] for hit in literal["hits"]} == {first["post"], third["post"]}
+          and first_hit["snippet"]["truncated_before"]
+          and first_hit["snippet"]["truncated_after"]
+          and first_hit["snippet"]["text"][first_hit["snippet"]["match_start"]:
+                                        first_hit["snippet"]["match_end"]] == "Needle_PCT%")
+
+    file_hit = run(db, "read", "--search", "100%_Q1", "--session", "bbbbbb")
+    check("search matches attachment filenames without reading attachment bodies",
+          [hit["post"] for hit in file_hit["hits"]] == [attachment_post["post"]]
+          and file_hit["hits"][0]["attachment_matches"] == ["证据_100%_Q1.txt"]
+          and file_hit["hits"][0]["snippet"] is None)
+    unicode_file_hit = run(db, "read", "--search", "证据", "--session", "bbbbbb")
+    check("search decodes Unicode attachment filenames before matching",
+          [hit["post"] for hit in unicode_file_hit["hits"]] == [attachment_post["post"]])
+
+    filtered = run(db, "read", "--search", "needle_pct%", "phrase", "--session", "bbbbbb",
+                   "--since", "250", "--until", "450", "--from", "u1")
+    check("search filters by stable author and inclusive time range",
+          [hit["post"] for hit in filtered["hits"]] == [archived["post"], third["post"]]
+          and all(hit["from_contact"] == "u1" for hit in filtered["hits"]))
+    bad_author = run(db, "read", "--search", "x", "--from", "alice",
+                     "--session", "bbbbbb", expect=2)
+    check("search author filter refuses a mutable display name",
+          bad_author["error"] == "bad-search-author")
+
+    archived_by_name = run(db, "read", "--search", "archived", "--room", "archive",
+                           "--session", "bbbbbb", expect=2)
+    archived_by_id = run(db, "read", "--search", "archived", "--room", "r2",
+                         "--session", "bbbbbb")
+    check("archived room search requires rN and marks every hit archived",
+          archived_by_name["error"] == "unknown-room"
+          and archived_by_id["hits"][0]["archived"])
+    forbidden = run(db, "read", "--search", "needle", "--room", "alpha",
+                    "--session", "cccccc", expect=2)
+    check("search enforces current room membership", forbidden["error"] == "not-room-member")
+
+    conn = sqlite3.connect(db)
+    after_cursor = conn.execute(
+        "SELECT last_read_post_id FROM room_members WHERE room_id=1 AND contact_id=2"
+    ).fetchone()[0]
+    conn.close()
+    owed_after = [item["id"] for item in run(db, "owed", "--session", "bbbbbb")["owed"]]
+    private = run(db, "read", "--search", "needle-private", "--session", "bbbbbb")
+    check("search does not advance read state, ACK inbox items, clear debt, or search DMs",
+          before_cursor == after_cursor == 0 and owed_before == owed_after
+          and private["hits"] == [] and "advance_to" not in page and "mark_read" not in page)
+
+    missing_room = run(db, "read", "--session", "bbbbbb", expect=2)
+    stray_filter = run(db, "read", "--room", "alpha", "--from", "u1",
+                       "--session", "bbbbbb", expect=2)
+    check("ordinary read still requires room and rejects search-only filters",
+          missing_room["error"] == "room-required"
+          and stray_filter["error"] == "search-option-without-search")
+    env = clean_env()
+    env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": db})
+    conflict = subprocess.run(
+        [sys.executable, BUS, "read", "--search", "x", "--around", "1",
+         "--session", "bbbbbb"], env=env, capture_output=True, text=True)
+    check("search mode is parser-exclusive with unread, before, and around",
+          conflict.returncode == 2 and "not allowed with argument" in conflict.stderr)
+
+
 def test_claim_retire_and_eject(tmp):
     db = fresh(tmp, "lifecycle")
     target = enroll(db, "aaaaaa-old", "worker")
@@ -811,6 +936,7 @@ def main():
             test_delivery_and_debts,
             test_rooms_mentions_reads_and_follow,
             test_room_resolution_and_follow_edges,
+            test_room_history_search,
             test_claim_retire_and_eject,
             test_claim_fences_inflight_wait,
             test_schema5_in_place_migration,
