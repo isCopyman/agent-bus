@@ -397,7 +397,7 @@ def resolve_contact(conn, token, room_name=None, active_only=True, actor_id=None
     alias_rows = []
     if room_name is None and actor_id is not None:
         alias_rows = conn.execute(
-            "SELECT DISTINCT c.* FROM room_members mine "
+            "SELECT c.*,mine.room_id AS match_room_id FROM room_members mine "
             "JOIN room_members theirs ON theirs.room_id=mine.room_id "
             "JOIN contacts c ON c.id=theirs.contact_id "
             "WHERE mine.contact_id=? AND mine.left_at IS NULL "
@@ -405,21 +405,15 @@ def resolve_contact(conn, token, room_name=None, active_only=True, actor_id=None
             (actor_id, key)).fetchall()
     name_rows = conn.execute("SELECT c.* FROM contacts c WHERE c.name_key=? " + retired,
                              (key,)).fetchall()
-    deterministic = []
-    if len(alias_rows) == 1:
-        deterministic.append(alias_rows[0]["id"])
-    if len(name_rows) == 1:
-        deterministic.append(name_rows[0]["id"])
-    if deterministic and len(set(deterministic)) == 1:
-        chosen = deterministic[0]
-        row = next(row for row in [*alias_rows, *name_rows] if row["id"] == chosen)
-        return row, None
     all_rows = [*alias_rows, *name_rows]
     if not all_rows:
         return None, _resolution_error(conn, token, actor_id, [], {}, unknown=True)
+    candidate_ids = {row["id"] for row in all_rows}
+    if len(candidate_ids) == 1:
+        return all_rows[0], None
     reasons = {}
     for row in alias_rows:
-        reasons.setdefault(row["id"], []).append("common_room_alias")
+        reasons.setdefault(row["id"], []).append(f"common_room_alias:r{row['match_room_id']}")
     for row in name_rows:
         reasons.setdefault(row["id"], []).append("name")
     return None, _resolution_error(conn, token, actor_id, all_rows, reasons)

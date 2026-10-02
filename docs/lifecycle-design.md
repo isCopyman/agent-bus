@@ -74,7 +74,9 @@ Direct recipient resolution is deterministic:
    display name forms a determinate source only when exactly one active contact
    has it.
 4. Every determinate source must name the same `uN`; disagreement returns
-   candidate cards instead of applying precedence.
+   candidate cards instead of applying precedence. A namespace that matches
+   multiple contacts is itself ambiguous and cannot be overridden by a unique
+   match from another namespace.
 
 Fuzzy directory search covers display names, current/recent titles, and room
 aliases, but is read-only. Candidate cards expose match reasons and factual

@@ -195,7 +195,8 @@ def _migrate_v4_to_v5(conn):
     try:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DROP INDEX IF EXISTS active_contact_name")
-        conn.execute("ALTER TABLE contacts ADD COLUMN name_source TEXT NOT NULL DEFAULT 'manual'")
+        conn.execute("ALTER TABLE contacts ADD COLUMN name_source TEXT NOT NULL DEFAULT 'manual' "
+                     "CHECK (name_source IN ('manual','title_seed','fallback'))")
         conn.execute("ALTER TABLE contacts ADD COLUMN machine_name TEXT")
         conn.execute("ALTER TABLE contacts ADD COLUMN session_title TEXT")
         conn.execute("ALTER TABLE contacts ADD COLUMN title_observed_at REAL")

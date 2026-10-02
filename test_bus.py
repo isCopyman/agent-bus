@@ -172,6 +172,13 @@ def test_titles_search_and_resolution(tmp):
                        "--body", "same target")
     check("same alias across common rooms resolves only when all point to one contact",
           unique_alias["sent"][0]["to_contact"] == "u2")
+    run(route_db, "room", "create", "three", "--session", "sender", "--members", "u3")
+    run(route_db, "room", "alias", "three", "buddy", "--session", "target-c")
+    conflicting_aliases = run(route_db, "send", "--to", "buddy", "--session", "sender",
+                              "--body", "ambiguous aliases", expect=2)
+    check("conflicting aliases across common rooms cannot be overridden by another match",
+          conflicting_aliases["error"] == "ambiguous-contact"
+          and {item["contact"] for item in conflicting_aliases["candidates"]} == {"u2", "u3"})
     run(route_db, "room", "alias", "one", "buddy-name", "--session", "target-b")
     cross_namespace = run(route_db, "send", "--to", "buddy-name", "--session", "sender",
                           "--body", "must not guess", expect=2)
