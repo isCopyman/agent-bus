@@ -330,7 +330,7 @@ existing handle before starting a new receiver.
 
 The HTTP parent exposes only the instantaneous fact that a recv request is
 active plus its last end time. This can flicker between long-poll slices, is
-used for display/advisory send hints only, and never proves that a model is
+used for display/advisory send hints and suppressing redundant wake hints, and never proves that a model is
 online or will act.
 
 Hooks are optional:
@@ -373,6 +373,56 @@ cannot act as the parent contact. Grok's inherited Claude hooks are deliberately
 silent for its camelCase payloads in this MVP; only Codex/Claude snake_case input
 is supported. Identity comes from the actual session ID, not a `source` label.
 
+### Codex idle-message wake (default on)
+
+The daemon checks every 30 seconds for unACKed, unabandoned DM/mention items
+at least 3 minutes old whose delivery lease is absent or expired. It submits a
+factual `[agent-bus] N new inbox item(s) (...)` through `codex queue` only for
+active Codex contacts bound to a full session UUID on this machine (or with no
+recorded machine). Active recv waits, plus a 5-second grace between wait slices,
+suppress this fallback. No message body, instruction, session ID, or secret is
+included in the hint. Inbox delivery/ACK, room reads, debts, and hook watermarks
+are untouched. This fallback does not replace the skill's live-wait obligation.
+
+```bash
+bus contacts wake status     # own contact preference and safe attempt counters
+bus contacts wake off        # persistent opt-out for this contact
+bus contacts wake on
+bus serve --no-codex-wake    # global off for this daemon launch
+# Alternatively set BUS_CODEX_WAKE=0 in the daemon environment before starting it.
+```
+
+Both global and contact switches default to on. `bus doctor` reports the daemon's
+global `codex_wake_enabled` flag; a contact preference alone does not guarantee
+that wake is available. Each contact gets at most one attempt per 10 minutes,
+including failures. The daemon discards subprocess stdout/stderr, enforces a
+10-second timeout, and records only fixed failure codes/counters. Missing Codex,
+unsupported Windows wrappers, failures, and timeouts produce no repeated logs.
+On Windows the npm native binary or a PATH `codex.exe` is required; no shell or
+batch interpolation is used and no console window is opened.
+
+Preferences, binding ID, inbox watermark, timestamps, and counters persist in
+`<bus.db>.codex-wake.sqlite3` next to the bus database; **back up and restore both
+together**. The sidecar contains no credentials or message bodies. It is separate
+from the main schema so wake never migrates or writes the message database.
+The watermark is reserved **before** invoking Codex, even on failure: a crash or
+timeout cannot make the same batch repeatedly queue. This is best-effort,
+at-most-one attempt per binding/batch, not exactly-once delivery. Older IDs that
+later lose their lease, failed batches, and re-deliveries below the watermark
+do not retry; newer IDs can trigger after cooldown. Rebinding resets the message
+watermark but preserves the contact cooldown and preference.
+
+Limitations: a Desktop conversation observed open and idle can resume after a
+queue message; a conversation with no attached client may only process it when
+opened later, when the hint may already be stale. Queue success means submitted,
+**not read or acted upon**. Wake is visible as a user message and can consume a
+new model turn's tokens. There is no reliable model-busy detector: not waiting
+does not prove idle, so a busy conversation may have the hint queued for later.
+ACK, binding, and wait state are rechecked immediately before dispatch, but can
+still change during the external call. Ordinary `recv` reconciles these races;
+an empty inbox after a stale hint is normal. Remote-host Codex sessions are not
+woken by this local adapter.
+
 ## Network and secrets
 
 The network bearer token protects one daemon deployment. The session credential
@@ -388,7 +438,7 @@ daemon owns it; every other runtime uses HTTP(S). See [docs/network.md](docs/net
 
 ```bash
 python test_bus.py
-python -m unittest test_transport test_presentation test_history test_hook_notify test_windows_launcher test_waiting_recipe -v
+python -m unittest discover -v
 node --test test_ui.cjs
 ```
 

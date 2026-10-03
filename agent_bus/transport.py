@@ -953,6 +953,7 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "backend": "http-server",
                              "version": VERSION, "schema": SCHEMA_VERSION,
                              "protocol": PROTOCOL_VERSION,
+                             "codex_wake_enabled": getattr(self.server, "codex_wake_enabled", False),
                              "time": _now()})
             return
         prefix = "/v1/blob/"
@@ -1260,6 +1261,8 @@ def cmd_serve(args):
     server.ui_lock = threading.Lock()
     server.ui_handoffs = {}
     server.ui_sessions = {}
+    server.codex_wake_enabled = (not getattr(args, "no_codex_wake", False)
+        and os.environ.get("BUS_CODEX_WAKE", "1").casefold() not in ("0", "false", "no", "off"))
     scheme = "http"
     if args.tls_cert or args.tls_key:
         if not (args.tls_cert and args.tls_key):
@@ -1274,12 +1277,18 @@ def cmd_serve(args):
           "db": server.db_path, "auth": "disabled" if args.insecure else "token",
           "owner_ui": bool(admin_token),
           "recv_slice_s": server.recv_slice,
+          "codex_wake_enabled": server.codex_wake_enabled,
           "note": "Docker uses host.docker.internal; remote hosts should use a VPN or TLS"})
+    from .codex_wake import WakeWorker
+    wake_worker = WakeWorker(server)
+    if server.codex_wake_enabled:
+        wake_worker.start()
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         pass
     finally:
+        wake_worker.stop()
         server.server_close()
     return 0
 

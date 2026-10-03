@@ -110,6 +110,9 @@ Run `bus COMMAND --help` for command-specific options.""")
     contacts.add_argument("--history")
     contacts.add_argument("--find", metavar="TEXT")
     contacts.add_argument("--all", action="store_true")
+    contact_sub = contacts.add_subparsers(dest="contacts_cmd")
+    wake = contact_sub.add_parser("wake", parents=[common], help="low-frequency Codex idle-wake preference")
+    wake.add_argument("wake_mode", nargs="?", choices=["status", "on", "off"], default="status")
     claim = sub.add_parser("claim", parents=[common])
     claim.add_argument("contact")
     claim.add_argument("--proof-session")
@@ -272,6 +275,8 @@ Run `bus COMMAND --help` for command-specific options.""")
     serve.add_argument("--recv-slice", type=float, default=transport.DEFAULT_RECV_SLICE)
     serve.add_argument("--max-request-mb", type=float, default=96.0)
     serve.add_argument("--verbose", action="store_true")
+    serve.add_argument("--no-codex-wake", action="store_true",
+                       help="disable default-on Codex idle-message queue hints for this daemon")
     config = sub.add_parser("client-config")
     config.add_argument("--url", required=True)
     config.add_argument("--token-file", required=True)
@@ -407,6 +412,9 @@ def main():
         }
         if args.cmd == "hook-context":
             raise SystemExit(cmd_hook_context(conn, args))
+        if args.cmd == "contacts" and getattr(args, "contacts_cmd", None) == "wake":
+            from .codex_wake import cmd_preference
+            raise SystemExit(_emit(cmd_preference(conn, args)))
         if args.cmd in handlers:
             result = handlers[args.cmd](conn, args)
         else:
