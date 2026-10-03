@@ -18,6 +18,7 @@ const state = {
   drafts: {},
   draftRev: 0,
   posting: null,
+  readSent: {},
 };
 let uiToken = sessionStorage.getItem("agent_bus_ui_token") || "";
 let queryGen = 0;
@@ -178,6 +179,9 @@ function renderBootstrap() {
     badge.append(make("span", "", "只读"));
   }
   badge.classList.toggle("writer", data.can_post);
+  $("#status-note").textContent = data.can_post
+    ? "浏览和搜索不改变任何投递状态；只有你打开某个群并看到最新消息时，才把该群标为你已读（不算回复）。"
+    : "只读查询不会标记已读、不会确认收取，也不改变谁欠谁回复。";
   const logout = make("button", "link-button", "退出");
   logout.type = "button";
   logout.addEventListener("click", logoutUi);
@@ -203,7 +207,7 @@ function renderBootstrap() {
     const mine = writer && room.members.find((member) => member.contact === writer && !member.left);
     if (mine?.pending_mentions) {
       const pill = make("span", "count-pill mention", `@${mine.pending_mentions}`);
-      pill.title = "这个群里 @ 你的消息数（网页查看不会把它们标为已处理）";
+      pill.title = "这个群里 @ 你、你还没看到的消息数；打开这个群看到最新消息后会消掉（不会算作已回复）";
       button.append(pill);
     }
     button.append(make("span", "nav-meta", room.last_post_at ? formatTime(room.last_post_at, "relative") : ""));
@@ -231,6 +235,7 @@ function renderBootstrap() {
     button.addEventListener("click", () => chooseContact(contact.contact));
     contactList.append(button);
   });
+  renderOutgoing();
   updateActiveNavigation();
 }
 
@@ -477,6 +482,64 @@ function renderContactCard(panel, contact) {
   }
 }
 
+/* ---------- read state and outgoing ---------- */
+
+function markRoomRead() {
+  const room = currentRoom();
+  const writer = state.bootstrap?.writer?.contact;
+  if (!room || !writer || !state.bootstrap.can_post || document.hidden) return;
+  if (!chatMode() || $("#contact-filter").value || $("#kind-filter").value !== "all"
+    || $("#since-filter").value || $("#until-filter").value) return;
+  if (!room.members.some((m) => m.contact === writer && !m.left)) return;
+  const timeline = $("#timeline");
+  if (timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight > 48) return;
+  const seen = state.messages.filter((item) => item.kind === "room" && item.room === room.room);
+  if (!seen.length) return;
+  const upTo = Math.max(...seen.map((item) => item.id));
+  if ((state.readSent[room.room] || 0) >= upTo) return;
+  state.readSent[room.room] = upTo;
+  api("/v1/ui/read", { method: "POST", body: JSON.stringify({ room: room.room, up_to_post: upTo }) })
+    .then(() => refreshBootstrapOnly())
+    .catch((error) => {
+      if ((state.readSent[room.room] || 0) === upTo) delete state.readSent[room.room];
+      if (error.status === 401) handleError(error);
+    });
+}
+
+async function refreshBootstrapOnly() {
+  try {
+    state.bootstrap = await api("/v1/ui/bootstrap");
+    renderBootstrap();
+    renderScope();
+  } catch (error) {
+    handleError(error);
+  }
+}
+
+function renderOutgoing() {
+  const items = state.bootstrap.writer ? state.bootstrap.outgoing || [] : [];
+  const section = $("#outgoing-section");
+  section.classList.toggle("hidden", !items.length);
+  $("#outgoing-count").textContent = String(items.length);
+  const list = $("#outgoing-list");
+  list.replaceChildren();
+  items.forEach((item) => {
+    const button = make("button", "nav-item outgoing-item");
+    button.type = "button";
+    const text = make("span", "contact-text");
+    const line = make("span", "contact-line");
+    line.append(make("span", "label", item.to || item.to_contact), addressNode(item.to_contact),
+      make("span", "contact-sub inline", item.kind === "dm" ? "私聊" : `# ${item.room_name || item.room}`));
+    text.append(line, make("span", "contact-sub", snippet(item.body, 40)));
+    const status = { retired: "已退役", left: "已离群", gone: "投递记录已清理", abandoned: "投递已放弃" }[item.target_status !== "active" ? item.target_status : item.delivery_state];
+    const meta = make("span", "nav-meta", status || DELIVERY[item.delivery_state] || "");
+    button.append(text, meta);
+    button.title = `等 ${item.to || item.to_contact} 回复你的 #${item.source_id}（${formatTime(item.created, "full")}）。只是记录，不会自动催。`;
+    button.addEventListener("click", () => (item.kind === "dm" ? chooseContact(item.to_contact) : chooseRoom(item.room)));
+    list.append(button);
+  });
+}
+
 /* ---------- timeline ---------- */
 
 function queryParams(before = null) {
@@ -549,6 +612,7 @@ async function loadMessages(reset = true, mode = "jump") {
     renderTimeline();
     restoreAnchor(reset ? mode : "older", anchor);
     refreshSelectedItem();
+    markRoomRead();
     const count = state.messages.length;
     $("#result-summary").textContent = searchQuery() ? `${count}${state.next ? "+" : ""} 条结果` : "";
     $("#daemon-status").title = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
@@ -1349,6 +1413,9 @@ function bindEvents() {
   $("#nav-all").addEventListener("click", chooseAll);
   $("#refresh").addEventListener("click", () => refreshAll("keep"));
   $("#load-more").addEventListener("click", () => loadMessages(false));
+  let readTimer = 0;
+  $("#timeline").addEventListener("scroll", () => { clearTimeout(readTimer); readTimer = setTimeout(markRoomRead, 400); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) markRoomRead(); });
   $("#toggle-side").addEventListener("click", () => { state.sideOpen = !state.sideOpen; renderScope(); });
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#composer").addEventListener("submit", postRoom);

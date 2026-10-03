@@ -105,6 +105,50 @@ def owed_count(conn, contact_id):
     return len(_owed_rows(conn, contact_id))
 
 
+def outgoing_items(conn, contact_id):
+    """Tracked requests this contact sent that a target has not answered with a linked reply."""
+    rows = conn.execute(
+        "SELECT 'dm' AS kind,d.id AS source_id,NULL AS room_id,d.to_contact AS target,d.body AS body,"
+        "d.created AS created,i.id AS inbox_id,i.claimed_at,i.lease_until,i.acked_at,i.abandoned_at,"
+        "NULL AS left_at FROM direct_messages d LEFT JOIN inbox_items i ON i.dm_id=d.id "
+        "WHERE d.from_contact=? AND d.needs_reply=1 AND NOT EXISTS (SELECT 1 FROM direct_messages r "
+        "WHERE r.in_reply_to=d.id AND r.from_contact=d.to_contact AND r.to_contact=d.from_contact) "
+        "UNION ALL "
+        "SELECT 'mention',p.id,p.room_id,pm.contact_id,p.body,p.created,i.id,i.claimed_at,"
+        "i.lease_until,i.acked_at,i.abandoned_at,m.left_at "
+        "FROM room_posts p JOIN post_mentions pm ON pm.post_id=p.id AND pm.needs_reply=1 "
+        "LEFT JOIN inbox_items i ON i.kind='mention' AND i.post_id=p.id AND i.to_contact=pm.contact_id "
+        "LEFT JOIN room_members m ON m.room_id=p.room_id AND m.contact_id=pm.contact_id "
+        "WHERE p.from_contact=? AND NOT EXISTS (SELECT 1 FROM room_posts r WHERE r.room_id=p.room_id "
+        "AND r.reply_to_post=p.id AND r.from_contact=pm.contact_id) "
+        "ORDER BY created,source_id,target",
+        (contact_id, contact_id),
+    ).fetchall()
+    items = []
+    for row in rows:
+        target = conn.execute("SELECT display_name,retired_at FROM contacts WHERE id=?",
+                              (row["target"],)).fetchone()
+        room = None
+        if row["room_id"] is not None:
+            room = conn.execute("SELECT name FROM rooms WHERE id=?", (row["room_id"],)).fetchone()
+        if target["retired_at"] is not None:
+            status = "retired"
+        elif row["left_at"] is not None:
+            status = "left"
+        else:
+            status = "active"
+        items.append({
+            "kind": row["kind"], "source_id": row["source_id"],
+            "room": f"r{row['room_id']}" if row["room_id"] is not None else None,
+            "room_name": room["name"] if room else None,
+            "to_contact": f"u{row['target']}", "to": target["display_name"],
+            "body": row["body"][:200], "created": row["created"],
+            "delivery_state": "gone" if row["inbox_id"] is None else _delivery_state(row),
+            "target_status": status,
+        })
+    return items
+
+
 def pending_request_count(conn, contact_id, room_id=None):
     sql = ("SELECT COUNT(*) FROM inbox_items WHERE to_contact=? AND needs_reply=1 "
            "AND acked_at IS NULL AND abandoned_at IS NULL")
@@ -209,9 +253,11 @@ def cmd_send(conn, args):
         presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
     except json.JSONDecodeError:
         presence = {}
-    if not (presence.get(str(target["id"])) or {}).get("wait_active", False):
-        out["delivery_hint"] = (
-            "message persisted; recipient is not currently in recv wait and will see it on a later recv")
+    out["delivery_hint"] = ("message saved and directed to the recipient; "
+                            "whether it was picked up shows in its delivery receipt")
+    if (presence.get(str(target["id"])) or {}).get("wait_active", False):
+        out["wait_observed"] = True
+        out["delivery_hint"] += "; recipient was observed in recv wait and may pick it up soon"
     if getattr(args, "project", None) or legacy_role or cross_project_address:
         out["deprecated"] = "bus send --to <uN|unique-name>"
     return out
@@ -414,6 +460,12 @@ def cmd_owed(conn, args):
     if legacy_error:
         conn.rollback()
         return legacy_error
+    if getattr(args, "outgoing", False):
+        items = outgoing_items(conn, actor["contact_id"])
+        conn.commit()
+        return {"ok": True, "direction": "outgoing", "outgoing": items,
+                "note": ("tracked requests you sent that have no linked reply yet; "
+                         "nothing is re-sent or nagged automatically") if items else None}
     rows = _owed_rows(conn, actor["contact_id"])
     conn.commit()
     out = {"ok": True, "owed": [_item_dict(conn, row, getattr(args, "project", None)) for row in rows],

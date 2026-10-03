@@ -301,3 +301,5 @@ button:disabled { cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+.outgoing-item .nav-meta { color: var(--amber); }
+.contact-sub.inline { display: inline; margin-left: 6px; }

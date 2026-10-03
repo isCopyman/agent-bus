@@ -147,6 +147,8 @@ Run `bus COMMAND --help` for command-specific options.""")
     inbox.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     owed = sub.add_parser("owed", parents=[common])
     owed.add_argument("--as", dest="role", help=argparse.SUPPRESS)
+    owed.add_argument("--outgoing", action="store_true",
+                      help="list tracked requests you sent that have no linked reply yet")
 
     leave = sub.add_parser("leave", parents=[common])
     leave.add_argument("--as", dest="role", help=argparse.SUPPRESS)
@@ -179,7 +181,9 @@ Run `bus COMMAND --help` for command-specific options.""")
     post.add_argument("--body", required=True)
     post.add_argument("--attach", action="append", default=[])
     post.add_argument("--mention", action="append", default=[])
-    post.add_argument("--ask", action="store_true")
+    post.add_argument("--ask", action="store_true",
+                      help="track a reply from the mentioned contacts (visible to both sides, "
+                           "never nagged automatically)")
     post.add_argument("--reply-to", dest="reply_to_post", type=int)
     read = sub.add_parser("read", parents=[common])
     read.add_argument("--room")

@@ -45,11 +45,30 @@ That wait indicator is deliberately labelled advisory: it never means online,
 working, or guaranteed wake-up.
 
 Human room posts use the same append-only ledger and permission checks as
-`bus post`. Select members in the composer to create structured mentions;
-plain textual `@name` remains inert. If a mentioned contact currently has an
-active receive wait, that request may return promptly. Otherwise the mention is
-durable and will be received later. Either outcome is shown as a fact, not an
-activation guarantee.
+`bus post`. In the composer the message text decides who is notified, and the
+list is recomputed on every edit and again on send: deleting an `@` removes
+that person, and pasted `@` text is recognised too. An exact `@uN` of a current
+member wins; otherwise the longest matching member label (room alias, name, or
+`uN`) is used, and CJK text may follow it directly. This is longest-label
+matching with a visible preview before sending, not strict whole-word matching.
+Ambiguous labels block sending until you pick a person (the text is rewritten to
+`@uN`) or mark it as plain text; any chip can be turned into plain text. `@`
+inside inline code and email-like `a@b` is ignored. "Track reply" (`--ask`) is
+never implied by a mention and is never nagged automatically. If a mentioned
+contact currently has an active receive wait, that request may return promptly;
+otherwise the mention is saved for a later receive. Either outcome is shown as
+a fact, not an activation guarantee.
+
+Browsing and searching never change delivery state. In writer mode, when the
+human has a room open (no search or filters), the page is visible, and the
+newest loaded post is scrolled into view, the page sends
+`POST /v1/ui/read {"room": "rN", "up_to_post": <newest rendered post>}`. The
+daemon takes the contact from the UI session, checks it is a human member and
+that the post belongs to the room, then in one transaction advances that
+human's read cursor (never backwards) and ACKs that human's own mentions in that
+room up to the post. Reading is not replying: tracked replies stay owed. The
+sidebar's "我在等回复" lists the human's own tracked requests that have no
+linked reply yet (the same data as `bus owed --outgoing`).
 
 The first ordinary `bus ui` creates one durable local `Owner` contact when
 needed and joins it to every active room. Active human contacts also join newly
@@ -127,10 +146,19 @@ bus read --search 'payment race' --room design --from u7 \
 bus post --room design --reply-to 12 --body "My answer" --session <current-session>
 ```
 
-A room post is stored once. Mentions create inbox notifications; `--ask` turns
-those notifications into independent debts for the mentioned contacts. Textual
-`@name` is inert. Quoting with `--reply-to` does not notify the original author,
-so add `--mention` when notification is intended.
+A room post is stored once. Mentions create inbox notifications; `--ask` tracks
+a reply from each mentioned contact independently (visible to both sides, never
+nagged automatically). Textual `@name` is inert; when a post's body contains an
+`@` but no `--mention` was given, the result carries a `hint` saying nobody was
+notified. Quoting with `--reply-to` does not notify the original author, so add
+`--mention` when notification is intended.
+
+`bus owed --outgoing` is the reverse view: your tracked DMs and room asks that a
+target has not yet answered with a linked reply, one item per message × target,
+with `delivery_state` (`pending`/`leased`/`lease-expired`/`acked`/`abandoned`,
+or `gone` after garbage collection) and `target_status` (`active`/`left`/
+`retired`). It is read-only and nothing is re-sent; deciding whether to follow
+up is left to you.
 
 Unread reads use a two-step client-byte confirmation: the server returns an
 `advance_to` post ID, and the remote client marks it read only after the complete

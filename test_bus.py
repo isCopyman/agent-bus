@@ -1015,6 +1015,60 @@ def test_hooks_setup_and_gc(tmp):
           stop.returncode == 2 and "room r1 post 2 from u1" in stop.stderr)
 
 
+def test_outgoing_and_post_hint(tmp):
+    db = fresh(tmp, "outgoing")
+    enroll(db, "aaaaaa-out-alice", "alice")
+    enroll(db, "bbbbbb-out-bob", "bob")
+    enroll(db, "cccccc-out-carol", "carol")
+    run(db, "room", "create", "work", "--session", "aaaaaa", "--members", "u2,u3")
+    run(db, "send", "--to", "u2", "--session", "aaaaaa", "--body", "dm request")
+    asked = run(db, "post", "--room", "work", "--session", "aaaaaa", "--body", "review",
+                "--mention", "u2,u3", "--ask")["post"]
+    run(db, "post", "--room", "work", "--session", "aaaaaa", "--body", "fyi", "--mention", "u2")
+
+    def outgoing():
+        result = run(db, "owed", "--outgoing", "--session", "aaaaaa")
+        return [(item["kind"], item["to_contact"], item["delivery_state"], item["target_status"])
+                for item in result["outgoing"]]
+
+    first = outgoing()
+    check("owed --outgoing lists each unanswered tracked request per target, not FYIs",
+          first == [("dm", "u2", "pending", "active"), ("mention", "u2", "pending", "active"),
+                    ("mention", "u3", "pending", "active")])
+    check("owed --outgoing is read-only and default owed stays incoming",
+          outgoing() == first and run(db, "owed", "--session", "aaaaaa")["owed"] == []
+          and run(db, "inbox", "--session", "bbbbbb")["pending"][0]["delivery"]["state"]
+          == "pending")
+    dm = next(item for item in run(db, "recv", "--session", "bbbbbb", "--all")["messages"]
+              if item["kind"] == "dm")
+    run(db, "send", "--to", "u1", "--session", "bbbbbb", "--reply-to", dm["id"], "--body", "ok")
+    run(db, "post", "--room", "work", "--session", "bbbbbb", "--body", "done",
+        "--reply-to", asked)
+    check("linked replies settle outgoing items one target at a time",
+          outgoing() == [("mention", "u3", "pending", "active")])
+    conn = sqlite3.connect(db)
+    conn.execute("DELETE FROM inbox_items WHERE to_contact=3")
+    conn.commit()
+    conn.close()
+    run(db, "retire", "--session", "cccccc")
+    check("outgoing marks a removed delivery and a retired target explicitly",
+          outgoing() == [("mention", "u3", "gone", "retired")])
+
+    def post(body, *extra):
+        return run(db, "post", "--room", "work", "--session", "aaaaaa", "--body", body, *extra)
+
+    hinted = post("@bob please look")
+    check("post hints when the body has an @ but nothing was notified",
+          "--mention" in hinted.get("hint", ""))
+    check("post hint ignores inline code and email-like text",
+          "hint" not in post("run `@bob` and mail a@b.example")
+          and "hint" not in post("plain text"))
+    mentioned = post("@bob please look", "--mention", "u2")
+    check("post with a mention reports a saved-and-directed receipt instead of a hint",
+          "hint" not in mentioned and "saved" in mentioned["delivery_hint"]
+          and "wait_observed" not in mentioned)
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -1145,6 +1199,64 @@ def test_owner_ui_http(tmp):
               and context["messages"][-1]["id"] == posted["post"]
               and run(db, "inbox", "--session", "bbbbbb")["pending"][-1]["post_id"]
               == posted["post"])
+        check("owner bootstrap lists the writer's tracked request as outgoing",
+              [(item["kind"], item["source_id"], item["to_contact"], item["delivery_state"])
+               for item in ui_request("/v1/ui/bootstrap", token=writer_token)["outgoing"]]
+              == [("mention", posted["post"], "u2", "pending")])
+
+        def alice_post(room, body, *extra):
+            return run(db, "post", "--room", room, "--session", "aaaaaa", "--body", body,
+                       "--mention", "u3", *extra)["post"]
+
+        asked = alice_post("r1", "owner please decide", "--ask")
+        plain = alice_post("r1", "owner fyi")
+        later = alice_post("r1", "owner after cutoff")
+        other_room = alice_post("r2", "owner elsewhere")
+        run(db, "send", "--to", "u3", "--session", "aaaaaa", "--body", "owner dm")
+
+        def human_items():
+            conn = sqlite3.connect(db)
+            rows = conn.execute(
+                "SELECT kind,post_id,acked_at FROM inbox_items WHERE to_contact=3 ORDER BY id"
+            ).fetchall()
+            conn.close()
+            return rows
+
+        read = ui_request("/v1/ui/read", {"room": "r1", "up_to_post": plain},
+                          token=writer_token, origin=url)
+        after_read = human_items()
+        first_acked = {post: acked for kind, post, acked in after_read if kind == "mention"}
+        repeat = ui_request("/v1/ui/read", {"room": "r1", "up_to_post": plain},
+                            token=writer_token, origin=url)
+        backwards = ui_request("/v1/ui/read", {"room": "r1", "up_to_post": asked},
+                               token=writer_token, origin=url)
+        check("owner UI read ACKs only the human's mentions in that room up to the cutoff",
+              read == {"ok": True, "room": "r1", "last_read_post_id": plain, "acked": 2}
+              and first_acked[asked] and first_acked[plain]
+              and first_acked[later] is None and first_acked[other_room] is None
+              and [acked for kind, _, acked in after_read if kind == "dm"] == [None]
+              and run(db, "inbox", "--session", "bbbbbb")["pending"][-1]["post_id"]
+              == posted["post"])
+        check("owner UI read is idempotent and its cursor never moves backwards",
+              repeat["acked"] == 0 and backwards["acked"] == 0
+              and backwards["last_read_post_id"] == plain
+              and {post: acked for kind, post, acked in human_items() if kind == "mention"}
+              == first_acked)
+        owner_room = next(room for room in ui_request(
+            "/v1/ui/bootstrap", token=writer_token)["rooms"] if room["room"] == "r1")
+        owner_member = next(m for m in owner_room["members"] if m["contact"] == "u3")
+        check("reading a tracked request in the owner UI does not count as replying",
+              owner_member["owed_replies"] == 1 and owner_member["pending_mentions"] == 1)
+        cross_room = ui_request("/v1/ui/read", {"room": "r1", "up_to_post": other_room},
+                                token=writer_token, origin=url, expect=400)
+        bad_cutoff = ui_request("/v1/ui/read", {"room": "r1", "up_to_post": "5"},
+                                token=writer_token, origin=url, expect=400)
+        check("owner UI read rejects a cutoff outside the room or of the wrong type",
+              cross_room["error"] == "post-not-in-room" and bad_cutoff["error"] == "bad-ui-read")
+        run(db, "post", "--room", "r1", "--session", "bbbbbb", "--body", "answered",
+            "--reply-to", posted["post"])
+        check("a linked reply removes the item from the owner's outgoing list",
+              ui_request("/v1/ui/bootstrap", token=writer_token)["outgoing"] == [])
 
         readonly_handoff = ui_request(
             "/v1/ui/handoff", {"client_protocol": 8}, admin=True,
@@ -1156,8 +1268,21 @@ def test_owner_ui_http(tmp):
             "/v1/ui/post", {"room": "r1", "body": "must fail"},
             token=readonly_token, origin=url, expect=403,
         )
+        read_refused = ui_request(
+            "/v1/ui/read", {"room": "r1", "up_to_post": later},
+            token=readonly_token, origin=url, expect=403,
+        )
+        read_cross_origin = ui_request(
+            "/v1/ui/read", {"room": "r1", "up_to_post": later},
+            token=writer_token, origin="http://127.0.0.1:3000", expect=403)
+        read_anonymous = ui_request(
+            "/v1/ui/read", {"room": "r1", "up_to_post": later}, origin=url, expect=401)
         check("read-only owner UI sessions cannot impersonate a room member",
-              refused["error"] == "ui-read-only")
+              refused["error"] == "ui-read-only"
+              and read_refused["error"] == "ui-read-only"
+              and read_cross_origin["error"] == "ui-origin-forbidden"
+              and read_anonymous["error"] == "ui-session-required"
+              and "outgoing" not in ui_request("/v1/ui/bootstrap", token=readonly_token))
         cookie_only = ui_request(
             "/v1/ui/bootstrap", cookie=f"agent_bus_ui={writer_token}", expect=401)
         bad_type = ui_request(
@@ -1227,8 +1352,10 @@ def test_remote_roundtrip(tmp):
         state = remote("rooms", "--session", "bbbbbb")
         check("remote mark-read makes unread zero", state["rooms"][0]["unread"] == 0)
         idle_send = remote("send", "--to", "bob", "--session", "aaaaaa", "--body", "request")
-        check("send reports a persisted-message advisory when no recv wait is active",
-              "persisted" in idle_send["delivery_hint"])
+        check("send reports a saved-and-directed advisory without claiming a later recv",
+              "saved" in idle_send["delivery_hint"]
+              and "later recv" not in idle_send["delivery_hint"]
+              and "wait_observed" not in idle_send)
         message = remote("recv", "--session", "bbbbbb", "--all")["messages"][-1]
         check("remote recv reports post-auto-ACK delivery state",
               message["delivery"]["state"] == "acked"
@@ -1255,8 +1382,9 @@ def test_remote_roundtrip(tmp):
         active_send = remote("send", "--to", "u2", "--session", "aaaaaa-remote",
                              "--body", "wake", "--notify")
         stdout, stderr = waiter.communicate(timeout=8)
-        check("send omits the idle advisory while a wait snapshot is active",
-              "delivery_hint" not in active_send and waiter.returncode == 0
+        check("send notes an observed recv wait while a wait snapshot is active",
+              active_send.get("wait_observed") is True
+              and "may pick it up soon" in active_send["delivery_hint"] and waiter.returncode == 0
               and not stderr and json.loads(stdout)["messages"])
         ended_cards = remote("contacts", "--session", "aaaaaa-remote")["contacts"]
         ended_bob = next(item for item in ended_cards if item["contact"] == "u2")
@@ -1283,6 +1411,7 @@ def main():
             test_room_resolution_and_follow_edges,
             test_room_history_search,
             test_owner_query_model,
+            test_outgoing_and_post_hint,
             test_claim_retire_and_eject,
             test_claim_fences_inflight_wait,
             test_schema6_in_place_migration,

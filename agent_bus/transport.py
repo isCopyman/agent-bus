@@ -738,6 +738,9 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                 result["writer"] = ({"contact": f"u{writer['contact_id']}",
                                      "name": writer["name"]} if writer else None)
                 result["can_post"] = writer is not None
+                if writer:
+                    from .inbox import outgoing_items
+                    result["outgoing"] = outgoing_items(conn, writer["contact_id"])
             elif path == "/v1/ui/messages":
                 result = query_messages(conn, params)
             elif path == "/v1/ui/context":
@@ -809,6 +812,38 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                 "but this never proves the agent is online or has acted."
             )
             self._json(200, result, {"Cache-Control": "no-store"})
+        finally:
+            conn.close()
+
+    def _ui_mark_read(self, session):
+        writer = session.get("writer")
+        if writer is None:
+            self._json(403, {"ok": False, "error": "ui-read-only"})
+            return
+        try:
+            payload = self._read_json()
+            room = str(payload.get("room") or "").strip()
+            post = payload.get("up_to_post")
+            if not room or isinstance(post, bool) or not isinstance(post, int) or post <= 0:
+                raise ValueError("room and a positive integer up_to_post are required")
+        except TypeError as exc:
+            self._json(415, {"ok": False, "error": "ui-json-required", "detail": str(exc)})
+            return
+        except ValueError as exc:
+            self._json(400, {"ok": False, "error": "bad-ui-read", "detail": str(exc)})
+            return
+        from .rooms import ui_mark_read
+        conn = connect(self.server.db_path)
+        try:
+            result = ui_mark_read(conn, types.SimpleNamespace(
+                session=writer["credential"], room=room, post=post))
+            if result.get("ok"):
+                status = 200
+            elif result.get("error") in ("unknown-room", "post-not-in-room"):
+                status = 400
+            else:
+                status = 403
+            self._json(status, result, {"Cache-Control": "no-store"})
         finally:
             conn.close()
 
@@ -931,6 +966,13 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
             session = self._ui_session()
             if session is not None:
                 self._ui_post_room(session)
+            return
+        if path == "/v1/ui/read":
+            if not self._ui_origin_allowed():
+                return
+            session = self._ui_session()
+            if session is not None:
+                self._ui_mark_read(session)
             return
         if not self._authorized():
             return

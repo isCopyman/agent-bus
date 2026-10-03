@@ -76,7 +76,9 @@ not a transferable address.
   filenames. It never advances reads, ACKs inbox items, or clears debt. Search
   does not include attachment contents or DMs; use `--around <post>` for context.
 - Text that looks like `@name` is inert. Notify with `--mention`; add `--ask`
-  only when a reply is genuinely required. `--ask` requires a mention.
+  to track a reply (visible to both sides, never nagged automatically) only
+  when you genuinely need an answer. `--ask` requires a mention.
+  `bus owed --outgoing` lists your tracked requests that have no linked reply.
 - `--reply-to` quotes a room post but does not notify its author. Add an explicit
   mention when notification is wanted.
 - Follow is a coarse new-post hint and is off by default. Use it sparingly.

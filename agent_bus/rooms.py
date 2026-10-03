@@ -1,6 +1,7 @@
 """Shared room ledger, membership, mentions, asks, follows, and reads."""
 
 import json
+import os
 import shlex
 import re
 import sqlite3
@@ -19,6 +20,8 @@ from .identity import (
 )
 from .inbox import _item_dict, _snapshot_attachments, _owed_rows
 
+# An @ that starts a word (not the middle of an address like a@b).
+_BODY_AT = re.compile(r"(?<![\w.@])@[^\s@`]+")
 
 def _now():
     return time.time()
@@ -308,8 +311,24 @@ def cmd_post(conn, args):
                 (contact_id, actor["contact_id"], f"{room['name']} has a new post #{post_id}",
                  room["id"], post_id, post_id, post_id, _now()))
     conn.commit()
-    return {"ok": True, **_room_ref(room), "post": post_id,
-            "mentions": [f"u{contact_id}" for contact_id in mentions], "ask": bool(args.ask)}
+    out = {"ok": True, **_room_ref(room), "post": post_id,
+           "mentions": [f"u{contact_id}" for contact_id in mentions], "ask": bool(args.ask)}
+    if mentions:
+        try:
+            presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
+        except json.JSONDecodeError:
+            presence = {}
+        waiting = [f"u{contact_id}" for contact_id in mentions
+                   if (presence.get(str(contact_id)) or {}).get("wait_active", False)]
+        out["delivery_hint"] = ("post saved and directed to the mentioned contacts; "
+                                "whether each picked it up shows in its delivery receipt")
+        if waiting:
+            out["wait_observed"] = waiting
+            out["delivery_hint"] += f"; observed in recv wait and may pick it up soon: {', '.join(waiting)}"
+    elif not args.mention and _BODY_AT.search(re.sub(r"`[^`]*`", "", args.body)):
+        out["hint"] = ("body contains @… but no --mention; nobody was notified. "
+                       "Add --mention uN to notify.")
+    return out
 
 
 def _post_dict(conn, row, actor_id):
@@ -593,6 +612,35 @@ def cmd_read(conn, args):
         result["advance_to"] = advance_to
         result["mark_read"] = {"room": f"r{room['id']}", "post": advance_to}
     return result
+
+
+def ui_mark_read(conn, args):
+    """A human saw a room up to a post in the web UI: advance their cursor and ACK
+    their mentions up to it. Reading is not replying, so reply debt is untouched."""
+    actor, room, _, error = _require_member(conn, args, allow_archived=True)
+    if error:
+        return error
+    if actor["kind"] != "human":
+        conn.rollback()
+        return {"ok": False, "error": "human-required"}
+    exists = conn.execute("SELECT 1 FROM room_posts WHERE room_id=? AND id=?",
+                          (room["id"], args.post)).fetchone()
+    if not exists:
+        conn.rollback()
+        return {"ok": False, "error": "post-not-in-room"}
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("UPDATE room_members SET last_read_post_id=MAX(last_read_post_id,?) "
+                 "WHERE room_id=? AND contact_id=?",
+                 (args.post, room["id"], actor["contact_id"]))
+    acked = conn.execute(
+        "UPDATE inbox_items SET acked_at=?,lease_until=NULL WHERE to_contact=? AND kind='mention' "
+        "AND room_id=? AND post_id<=? AND acked_at IS NULL AND abandoned_at IS NULL",
+        (_now(), actor["contact_id"], room["id"], args.post)).rowcount
+    cursor = conn.execute("SELECT last_read_post_id FROM room_members WHERE room_id=? AND contact_id=?",
+                          (room["id"], actor["contact_id"])).fetchone()[0]
+    conn.commit()
+    return {"ok": True, "room": f"r{room['id']}", "last_read_post_id": cursor, "acked": acked}
 
 
 def cmd_mark_read(conn, args):
