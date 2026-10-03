@@ -46,6 +46,7 @@ test('same-name DM participants show separate stable addresses and session conte
   assert.match(h.text(row), /opus-1 u2/); assert.match(h.text(row), /opus-1 u3/);
   assert.match(row.title, /Claude · 评审会话/); assert.match(row.title, /Codex · 实现会话/);
   assert.equal(row.children[0].children.length, 2);
+  assert.equal(row.children[0].children[0].children[0].textContent, 'O');
   assert.equal(row.children[1].children.length, 2);
 });
 

@@ -181,10 +181,10 @@ function contactTone(id) {
   return `contact-tone-${hash % 10}`;
 }
 
-function contactAvatar(id, label = nameOf(id), large = false) {
+function contactAvatar(id, label = nameOf(id), large = false, compact = false) {
   const contact = contactById(id);
   const avatar = make("span", `avatar contact-avatar ${contactTone(id)}${large ? " large" : ""}`);
-  avatar.append(make("span", "avatar-initials", initials(label)));
+  avatar.append(make("span", "avatar-initials", compact ? [...initials(label)][0] : initials(label)));
   const harness = contact?.kind === "human" ? "human" : contact?.harness;
   // Small local symbols identify the harness; they are not network-loaded logos.
   const paths = {
@@ -335,7 +335,7 @@ function conversationButton(item) {
   text.append(line);
   text.append(make("span", "contact-sub dm-preview", `${nameOf(item.last_from)} · ${item.last_from}：${snippet(item.last_preview, 40)}`));
   const avatar = other ? contactAvatar(other) : make("span", "pair-avatar");
-  if (!other) [left, right].forEach((id) => avatar.append(contactAvatar(id)));
+  if (!other) [left, right].forEach((id) => avatar.append(contactAvatar(id, nameOf(id), false, true)));
   button.append(avatar, text,
     make("span", "nav-meta", formatTime(item.last_at, "relative")));
   button.title = `${pairLabel(item.contacts)}\n${item.contacts.map(contactSummary).filter(Boolean).join("\n")}\n${item.message_count} 条私聊 · 最近 ${formatTime(item.last_at, "full")}`;

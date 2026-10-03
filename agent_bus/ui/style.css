@@ -116,7 +116,7 @@ button:disabled { cursor: not-allowed; }
 .pair-label { gap: 4px; }
 .dm-preview { margin-top: 3px; }
 .pair-avatar { position: relative; width: 32px; height: 40px; flex: 0 0 32px; }
-.pair-avatar .avatar { position: absolute; width: 23px; height: 23px; font-size: 9px; border: 2px solid var(--panel); }
+.pair-avatar .avatar { position: absolute; width: 26px; height: 26px; font-size: 10px; border: 2px solid var(--panel); }
 .pair-avatar .avatar:last-child { right: 0; bottom: 0; }
 .directory { margin-top: 18px; }
 .directory.inner { margin: 8px 0 0; }
@@ -167,8 +167,10 @@ button:disabled { cursor: not-allowed; }
 .harness-mark { position: absolute; right: -4px; bottom: -4px; display: grid; place-items: center; width: 15px; height: 15px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--contact-ink); font-size: 9px; }
 .harness-mark svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .avatar-wait { position: absolute; top: -2px; right: -2px; width: 8px; height: 8px; border: 2px solid var(--panel); border-radius: 50%; background: #2563eb; }
-.pair-avatar .harness-mark { width: 12px; height: 12px; right: -3px; bottom: -3px; }
+.pair-avatar .avatar-initials { position: absolute; top: 1px; left: 4px; }
+.pair-avatar .harness-mark { width: 11px; height: 11px; right: 0; bottom: 0; }
 .pair-avatar .harness-mark svg { width: 9px; height: 9px; }
+.pair-avatar .avatar-wait { top: 0; right: 0; width: 6px; height: 6px; border-width: 1px; }
 .gutter { display: flex; justify-content: center; }
 .gutter-time { visibility: hidden; padding-top: 3px; color: var(--ink-3); font-size: 11px; font-family: var(--mono); }
 .message.continued:hover .gutter-time, .message.continued.selected .gutter-time { visibility: visible; }

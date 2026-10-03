@@ -63,11 +63,14 @@ const assert = require('node:assert/strict');
       const [a, b] = row.querySelectorAll('.contact-avatar');
       return { colours: [getComputedStyle(a).backgroundColor, getComputedStyle(b).backgroundColor],
         overlap: a.getBoundingClientRect().bottom > b.getBoundingClientRect().top,
+        overflow: [...row.querySelectorAll('.pair-avatar .contact-avatar, .pair-avatar .avatar-initials')]
+          .some(node => node.scrollWidth > node.clientWidth),
         icons: row.querySelectorAll('.harness-mark svg').length,
         wait: row.querySelector('.avatar-wait')?.title };
     });
     assert.notEqual(identity.colours[0], identity.colours[1]);
     assert.equal(identity.overlap, true); assert.equal(identity.icons, 2);
+    assert.equal(identity.overflow, false, 'stacked avatar initials must fit without clipping');
     assert.match(identity.wait, /不代表在线/);
     await page.screenshot({ path: path.join(output, 'dm-desktop.png') });
     await page.locator('#dm-search').fill('前端实现');
