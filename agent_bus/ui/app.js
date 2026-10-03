@@ -614,6 +614,7 @@ async function loadMessages(reset = true, mode = "jump") {
   const signal = reset ? queryController.signal : undefined;
   const scopeKey = reset ? queryParams().toString() : null;
   if (reset && mode === "jump") showError("");
+  let rendered = false;
   try {
     const result = await api(`/v1/ui/messages?${queryParams(reset ? null : state.next)}`, signal ? { signal } : {});
     if (gen !== queryGen) return;
@@ -625,7 +626,7 @@ async function loadMessages(reset = true, mode = "jump") {
     renderTimeline();
     restoreAnchor(reset ? mode : "older", anchor);
     refreshSelectedItem();
-    markRoomRead();
+    rendered = true;
     const count = state.messages.length;
     $("#result-summary").textContent = searchQuery() ? `${count}${state.next ? "+" : ""} 条结果` : "";
     $("#daemon-status").title = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
@@ -635,6 +636,9 @@ async function loadMessages(reset = true, mode = "jump") {
     if (reset && gen === queryGen) resetInFlight = false;
     if (!reset) { loadingMore = false; $("#load-more").disabled = false; }
   }
+  // After this generation's in-flight flag is cleared, so a short room that
+  // never scrolls is still marked read once it is visibly loaded.
+  if (rendered && gen === queryGen) markRoomRead();
 }
 
 function sameThread(a, b) {
