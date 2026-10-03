@@ -20,7 +20,11 @@ const state = {
   posting: null,
   readSent: {},
   loadedScope: null,
+  peer: "",
+  dmExpanded: false,
 };
+const DM_PREVIEW = 12;
+const INACTIVE_AFTER = 7 * 24 * 3600;
 let uiToken = sessionStorage.getItem("agent_bus_ui_token") || "";
 let queryGen = 0;
 let queryController = null;
@@ -147,6 +151,9 @@ const contactById = (id) => state.bootstrap?.contacts.find((item) => item.contac
 const roomById = (id) => state.bootstrap?.rooms.find((item) => item.room === id);
 const currentRoom = () => roomById($("#room-filter").value);
 const currentContact = () => contactById($("#contact-filter").value);
+// A pair view is the contact filter plus a peer, limited to direct messages.
+const currentPair = () => (state.peer && $("#contact-filter").value && !$("#room-filter").value
+  && $("#kind-filter").value !== "room" ? [$("#contact-filter").value, state.peer] : null);
 const searchQuery = () => $("#search-input").value.trim();
 const chatMode = () => !searchQuery();
 
@@ -190,7 +197,6 @@ function renderBootstrap() {
 
   const activeRooms = data.rooms.filter((room) => !room.archived);
   $("#room-count").textContent = String(activeRooms.length);
-  $("#contact-count").textContent = String(data.contacts.filter((c) => !c.retired).length);
 
   fillSelect($("#room-filter"), "任意群聊", data.rooms.map((room) => [room.room, `${room.archived ? "[已归档] " : ""}${room.name} · ${room.room}`]));
   fillSelect($("#contact-filter"), "任意联系人", data.contacts.map((contact) => [contact.contact, `${contact.name} · ${contact.contact}`]));
@@ -216,28 +222,72 @@ function renderBootstrap() {
     roomList.append(button);
   });
 
-  const contacts = [...data.contacts].sort((a, b) => (a.retired - b.retired) || ((b.last_activity_at || 0) - (a.last_activity_at || 0)));
-  const contactList = $("#contact-list");
-  contactList.replaceChildren();
-  contacts.forEach((contact) => {
-    const button = make("button", `nav-item contact-item${contact.retired ? " retired" : ""}`);
-    button.type = "button";
-    button.dataset.contact = contact.contact;
-    const text = make("span", "contact-text");
-    const line = make("span", "contact-line");
-    line.append(make("span", "label", contact.name));
-    const harness = harnessBadge(contact);
-    if (harness) line.append(harness);
-    text.append(line);
-    const sub = contact.retired ? "已退役" : contact.title || contact.cwd || "";
-    if (sub) text.append(make("span", "contact-sub", sub));
-    button.append(make("span", "avatar", initials(contact.name)), text, addressNode(contact.contact));
-    button.title = [contact.name, contact.contact, contact.title, contact.cwd, contact.machine].filter(Boolean).join(" · ");
-    button.addEventListener("click", () => chooseContact(contact.contact));
-    contactList.append(button);
-  });
+  const now = Date.now() / 1000;
+  const inactive = (contact) => contact.retired || !contact.last_activity_at || now - contact.last_activity_at > INACTIVE_AFTER;
+  const contacts = [...data.contacts].sort((a, b) => (b.last_activity_at || 0) - (a.last_activity_at || 0));
+  const active = contacts.filter((contact) => !inactive(contact));
+  const dormant = contacts.filter(inactive);
+  $("#contact-count").textContent = String(active.length);
+  $("#contact-list").replaceChildren(...active.map(contactButton));
+  $("#inactive-list").replaceChildren(...dormant.map(contactButton));
+  $("#inactive-count").textContent = String(dormant.length);
+  $("#inactive-contacts").classList.toggle("hidden", !dormant.length);
+  renderConversations();
   renderOutgoing();
   updateActiveNavigation();
+}
+
+function contactButton(contact) {
+  const button = make("button", `nav-item contact-item${contact.retired ? " retired" : ""}`);
+  button.type = "button";
+  button.dataset.contact = contact.contact;
+  const text = make("span", "contact-text");
+  const line = make("span", "contact-line");
+  line.append(make("span", "label", contact.name));
+  const harness = harnessBadge(contact);
+  if (harness) line.append(harness);
+  text.append(line);
+  const sub = contact.retired ? "已退役" : contact.title || contact.cwd || "";
+  if (sub) text.append(make("span", "contact-sub", sub));
+  button.append(make("span", "avatar", initials(contact.name)), text, addressNode(contact.contact));
+  button.title = [contact.name, contact.contact, contact.title, contact.cwd, contact.machine].filter(Boolean).join(" · ");
+  button.addEventListener("click", () => chooseContact(contact.contact));
+  return button;
+}
+
+const nameOf = (id) => contactById(id)?.name || id;
+
+function conversationButton(item) {
+  const writer = state.bootstrap.writer?.contact;
+  const [left, right] = item.contacts;
+  // When the writer is one side, the row is simply the other person.
+  const other = right === writer ? left : left === writer ? right : null;
+  const button = make("button", "nav-item contact-item conversation-item");
+  button.type = "button";
+  button.dataset.pair = item.contacts.join("|");
+  const text = make("span", "contact-text");
+  const line = make("span", "contact-line");
+  if (other) line.append(make("span", "label", nameOf(other)), addressNode(other));
+  else line.append(make("span", "label", `${nameOf(left)} ↔ ${nameOf(right)}`));
+  text.append(line, make("span", "contact-sub", `${nameOf(item.last_from)}：${snippet(item.last_preview, 40)}`));
+  button.append(make("span", "avatar", other ? initials(nameOf(other)) : "↔"), text,
+    make("span", "nav-meta", formatTime(item.last_at, "relative")));
+  button.title = `${item.contacts.map((id) => `${nameOf(id)} ${id}`).join(" ↔ ")} · ${item.message_count} 条私聊`;
+  button.addEventListener("click", () => chooseConversation(item.contacts));
+  return button;
+}
+
+function renderConversations() {
+  const items = state.bootstrap.conversations || [];
+  $("#dm-count").textContent = String(items.length);
+  const pair = currentPair();
+  // The open conversation stays listed even when it is beyond the preview.
+  const shown = state.dmExpanded ? items : items.filter((item, index) => index < DM_PREVIEW
+    || (pair && pair.every((id) => item.contacts.includes(id))));
+  $("#dm-list").replaceChildren(...shown.map(conversationButton));
+  const more = $("#dm-more");
+  more.classList.toggle("hidden", items.length <= DM_PREVIEW);
+  more.textContent = state.dmExpanded ? "收起" : `显示全部 ${items.length} 个私聊`;
 }
 
 function fillSelect(select, placeholder, options) {
@@ -250,10 +300,13 @@ function fillSelect(select, placeholder, options) {
 function updateActiveNavigation() {
   const room = $("#room-filter").value;
   const contact = $("#contact-filter").value;
+  const pair = currentPair();
   document.querySelectorAll(".nav-item").forEach((item) => {
-    const active = item.dataset.scope === "all"
-      ? !room && !contact
-      : (item.dataset.room && item.dataset.room === room) || (item.dataset.contact && !room && item.dataset.contact === contact);
+    let active = false;
+    if (item.dataset.scope === "all") active = !room && !contact;
+    else if (item.dataset.room) active = item.dataset.room === room;
+    else if (item.dataset.pair) active = Boolean(pair) && pair.every((id) => item.dataset.pair.split("|").includes(id));
+    else if (item.dataset.contact) active = !room && !pair && item.dataset.contact === contact;
     item.classList.toggle("active", Boolean(active));
     if (active) item.setAttribute("aria-current", "true"); else item.removeAttribute("aria-current");
   });
@@ -271,6 +324,7 @@ function scopeChanged() {
 }
 
 function chooseRoom(room) {
+  state.peer = "";
   $("#room-filter").value = room;
   $("#contact-filter").value = "";
   $("#kind-filter").value = "all";
@@ -278,20 +332,33 @@ function chooseRoom(room) {
 }
 
 function chooseContact(contact) {
+  state.peer = "";
   $("#contact-filter").value = contact;
   $("#room-filter").value = "";
   $("#kind-filter").value = "all";
   scopeChanged();
 }
 
+function chooseConversation(pair) {
+  const writer = state.bootstrap.writer?.contact;
+  // The contact filter holds the other party, so the side card is about them.
+  const [contact, peer] = pair[0] === writer ? [pair[1], pair[0]] : [pair[0], pair[1]];
+  state.peer = peer;
+  $("#contact-filter").value = contact;
+  $("#room-filter").value = "";
+  $("#kind-filter").value = "dm";
+  scopeChanged();
+}
+
 function chooseAll() {
+  state.peer = "";
   $("#contact-filter").value = "";
   $("#room-filter").value = "";
   scopeChanged();
 }
 
 function updateFilterCount() {
-  const count = [$("#kind-filter").value !== "all", $("#since-filter").value, $("#until-filter").value].filter(Boolean).length;
+  const count = [$("#kind-filter").value !== "all" && !currentPair(), $("#since-filter").value, $("#until-filter").value].filter(Boolean).length;
   const pill = $("#filter-count");
   pill.textContent = String(count);
   pill.classList.toggle("hidden", !count);
@@ -316,13 +383,17 @@ function renderScope() {
     if (room.archived) title.append(make("span", "tag", "已归档"));
     const members = room.members.filter((m) => !m.left).length;
     sub.append(addressNode(room.room), make("span", "", ` · ${members} 位成员 · ${room.post_count} 条消息${contact ? ` · 只看 ${contact.name}` : ""}`));
+  } else if (currentPair()) {
+    const [left, right] = currentPair();
+    title.append(make("span", "", nameOf(left)), make("span", "scope-hash", "↔"), make("span", "", nameOf(right)));
+    sub.append(addressNode(left), make("span", "", " ↔ "), addressNode(right), make("span", "", " · 只有这两人之间的私聊"));
   } else if (contact) {
     title.append(make("span", "", contact.name));
     const harness = harnessBadge(contact);
     if (harness) title.append(harness);
     sub.append(addressNode(contact.contact));
     const detail = [contact.title, contact.cwd].filter(Boolean).join(" · ");
-    sub.append(make("span", "", ` · 与 ${contact.name} 相关的群消息和私聊${detail ? ` · ${detail}` : ""}`));
+    sub.append(make("span", "", ` · ${contact.name} 参与的所有群消息和私聊${detail ? ` · ${detail}` : ""}`));
   } else {
     title.textContent = "全部消息";
     sub.textContent = `${state.bootstrap.rooms.length} 个群聊和所有私聊，按时间排列`;
@@ -482,6 +553,24 @@ function renderContactCard(panel, contact) {
     });
     panel.append(section);
   }
+  const talks = (state.bootstrap.conversations || []).filter((item) => item.contacts.includes(contact.contact));
+  if (talks.length) {
+    const section = make("div", "side-section");
+    section.append(make("h4", "", `私聊 ${talks.length}`));
+    talks.forEach((item) => {
+      const other = item.contacts.find((id) => id !== contact.contact);
+      const row = make("button", "member");
+      row.type = "button";
+      row.addEventListener("click", () => chooseConversation(item.contacts));
+      const text = make("span", "member-text");
+      const line = make("span", "member-line");
+      line.append(make("strong", "", `↔ ${nameOf(other)}`), addressNode(other));
+      text.append(line, make("span", "member-sub", `${item.message_count} 条 · 最近 ${formatTime(item.last_at, "relative")}`));
+      row.append(text);
+      section.append(row);
+    });
+    panel.append(section);
+  }
 }
 
 /* ---------- read state and outgoing ---------- */
@@ -546,7 +635,8 @@ function renderOutgoing() {
     const meta = make("span", "nav-meta", status || DELIVERY[item.delivery_state] || "");
     button.append(text, meta);
     button.title = `等 ${item.to || item.to_contact} 回复你的 #${item.source_id}（${formatTime(item.created, "full")}）。只是记录，不会自动催。`;
-    button.addEventListener("click", () => (item.kind === "dm" ? chooseContact(item.to_contact) : chooseRoom(item.room)));
+    button.addEventListener("click", () => (item.kind === "dm"
+      ? chooseConversation([item.to_contact, state.bootstrap.writer.contact]) : chooseRoom(item.room)));
     list.append(button);
   });
 }
@@ -562,6 +652,8 @@ function queryParams(before = null) {
     room: $("#room-filter").value,
   };
   for (const [key, value] of Object.entries(values)) if (value) params.set(key, value);
+  const pair = currentPair();
+  if (pair) params.set("peer", pair[1]);
   const since = $("#since-filter").value;
   const until = $("#until-filter").value;
   if (since) params.set("since", String(new Date(since).getTime() / 1000));
@@ -1414,7 +1506,16 @@ function bindEvents() {
   $("#search-input").addEventListener("input", () => $("#search-clear").classList.toggle("hidden", !$("#search-input").value));
   $("#search-clear").addEventListener("click", () => { $("#search-input").value = ""; $("#search-clear").classList.add("hidden"); scopeChanged(); });
   ["#kind-filter", "#contact-filter", "#room-filter", "#since-filter", "#until-filter"].forEach((selector) => {
-    $(selector).addEventListener("change", scopeChanged);
+    $(selector).addEventListener("change", () => {
+      // Picking a contact or room by hand leaves the pair view.
+      if (selector === "#contact-filter" || selector === "#room-filter") state.peer = "";
+      scopeChanged();
+    });
+  });
+  $("#dm-more").addEventListener("click", () => {
+    state.dmExpanded = !state.dmExpanded;
+    renderConversations();
+    updateActiveNavigation();
   });
   $("#toggle-filters").addEventListener("click", () => {
     const bar = $("#filterbar");
@@ -1422,7 +1523,7 @@ function bindEvents() {
     $("#toggle-filters").setAttribute("aria-expanded", String(!bar.classList.contains("hidden")));
   });
   $("#clear-filters").addEventListener("click", () => {
-    $("#kind-filter").value = "all"; $("#contact-filter").value = ""; $("#room-filter").value = "";
+    $("#kind-filter").value = "all"; $("#contact-filter").value = ""; $("#room-filter").value = ""; state.peer = "";
     $("#since-filter").value = ""; $("#until-filter").value = ""; $("#search-input").value = "";
     $("#search-clear").classList.add("hidden");
     scopeChanged();
@@ -1452,6 +1553,15 @@ function bindEvents() {
   });
 }
 
+// Open where the conversation is: the latest active room the writer is in,
+// else the latest active room. The mixed timeline stays one click away.
+function defaultRoom() {
+  const writer = state.bootstrap.writer?.contact;
+  const rooms = state.bootstrap.rooms.filter((room) => !room.archived && room.post_count)
+    .sort((a, b) => (b.last_post_at || 0) - (a.last_post_at || 0));
+  return rooms.find((room) => room.members.some((m) => m.contact === writer && !m.left)) || rooms[0] || null;
+}
+
 async function start() {
   if (!await authorize()) return;
   try {
@@ -1465,6 +1575,9 @@ async function start() {
   $("#auth").classList.add("hidden");
   $("#app").classList.remove("hidden");
   renderBootstrap();
+  const home = defaultRoom();
+  if (home) $("#room-filter").value = home.room;
+  updateActiveNavigation();
   renderScope();
   renderComposer();
   await loadMessages(true, "jump");

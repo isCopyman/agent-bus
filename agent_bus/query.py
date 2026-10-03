@@ -126,7 +126,12 @@ def _query_rows(conn, filters, cursor, batch_size=200):
     if filters["kind"] != "all":
         clauses.append("kind=?")
         params.append(filters["kind"])
-    if filters["contact"] is not None:
+    if filters["contact"] is not None and filters.get("peer") is not None:
+        clauses.append("kind='dm' AND ((from_contact=? AND to_contact=?) "
+                       "OR (from_contact=? AND to_contact=?))")
+        params.extend([filters["contact"], filters["peer"],
+                       filters["peer"], filters["contact"]])
+    elif filters["contact"] is not None:
         clauses.append("(from_contact=? OR to_contact=?)")
         params.extend([filters["contact"], filters["contact"]])
     if filters["room"] is not None:
@@ -255,6 +260,7 @@ def query_messages(conn, params):
     filters = {
         "kind": kind,
         "contact": _parse_address(params.get("contact"), "u", "contact"),
+        "peer": _parse_address(params.get("peer"), "u", "peer"),
         "room": _parse_address(params.get("room"), "r", "room"),
         "since": _parse_time(params.get("since"), "since"),
         "until": _parse_time(params.get("until"), "until"),
@@ -262,6 +268,12 @@ def query_messages(conn, params):
     if filters["since"] is not None and filters["until"] is not None \
             and filters["since"] > filters["until"]:
         raise ValueError("since must not be later than until")
+    if filters["peer"] is not None and filters["contact"] is None:
+        raise ValueError("peer requires contact")
+    if filters["peer"] is not None and filters["peer"] == filters["contact"]:
+        raise ValueError("peer must differ from contact")
+    if filters["peer"] is not None and kind == "room":
+        raise ValueError("peer selects a direct conversation; kind must be all or dm")
     query = (params.get("q") or "").strip()
     cursor = _decode_cursor(params.get("before"))
     hits = []
@@ -288,6 +300,7 @@ def query_messages(conn, params):
         "filters": {
             "kind": kind,
             "contact": f"u{filters['contact']}" if filters["contact"] else None,
+            "peer": f"u{filters['peer']}" if filters["peer"] else None,
             "room": f"r{filters['room']}" if filters["room"] else None,
             "since": filters["since"],
             "until": filters["until"],
@@ -433,6 +446,22 @@ def query_bootstrap(conn, presence=None):
             "post_count": row["post_count"], "last_post_at": row["last_post_at"],
             "members": members.get(row["id"], []),
         })
+    conversations = []
+    for row in conn.execute(
+        "SELECT MIN(from_contact,to_contact) low,MAX(from_contact,to_contact) high,"
+        "COUNT(*) message_count,MAX(created) last_at,MAX(id) last_id "
+        "FROM direct_messages WHERE from_contact IS NOT NULL AND to_contact IS NOT NULL "
+        "GROUP BY low,high ORDER BY last_at DESC"
+    ):
+        last = conn.execute(
+            "SELECT from_contact,body FROM direct_messages WHERE id=?", (row["last_id"],)
+        ).fetchone()
+        conversations.append({
+            "contacts": [f"u{row['low']}", f"u{row['high']}"],
+            "message_count": row["message_count"], "last_at": row["last_at"],
+            "last_from": f"u{last['from_contact']}",
+            "last_preview": (last["body"] or "")[:120],
+        })
     stats = {
         "contacts": len(contacts),
         "rooms": len(rooms),
@@ -442,7 +471,8 @@ def query_bootstrap(conn, presence=None):
             "SELECT COUNT(*) FROM inbox_items WHERE acked_at IS NULL AND abandoned_at IS NULL"
         ).fetchone()[0],
     }
-    return {"ok": True, "contacts": contacts, "rooms": rooms, "stats": stats,
+    return {"ok": True, "contacts": contacts, "rooms": rooms,
+            "conversations": conversations, "stats": stats,
             "semantics": {"read_only": True, "presence_is_advisory": True,
                           "queries_change_delivery_state": False}}
 

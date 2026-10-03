@@ -52,9 +52,6 @@
 
     <div id="workspace" class="workspace">
       <aside class="sidebar" aria-label="导航">
-        <button id="nav-all" type="button" class="nav-item nav-all" data-scope="all">
-          <span class="nav-glyph" aria-hidden="true">≡</span><span class="label">全部消息</span>
-        </button>
         <section id="outgoing-section" class="hidden">
           <div class="section-title" title="你发出的“跟踪回复”里，对方还没引用回复的。只是记录，不会自动催。"><span>我在等回复</span><span id="outgoing-count"></span></div>
           <div id="outgoing-list" class="nav-list contacts"></div>
@@ -64,8 +61,22 @@
           <div id="room-list" class="nav-list"></div>
         </section>
         <section>
-          <div class="section-title"><span>联系人</span><span id="contact-count"></span></div>
+          <div class="section-title" title="两个联系人之间的一对一私聊，按最近一条排序"><span>私聊</span><span id="dm-count"></span></div>
+          <div id="dm-list" class="nav-list contacts"></div>
+          <button id="dm-more" type="button" class="link-button nav-more hidden"></button>
+        </section>
+        <details id="directory" class="directory">
+          <summary class="section-title"><span>通讯录</span><span id="contact-count"></span></summary>
           <div id="contact-list" class="nav-list contacts"></div>
+          <details id="inactive-contacts" class="directory inner hidden">
+            <summary class="section-title"><span>已退役或 7 天没动静</span><span id="inactive-count"></span></summary>
+            <div id="inactive-list" class="nav-list contacts"></div>
+          </details>
+        </details>
+        <section class="nav-footer">
+          <button id="nav-all" type="button" class="nav-item nav-all" data-scope="all" title="所有群聊和私聊混在一起按时间排列，适合配合搜索和筛选使用">
+            <span class="nav-glyph" aria-hidden="true">≡</span><span class="label">全部消息（按时间混排）</span>
+          </button>
         </section>
       </aside>
 

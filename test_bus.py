@@ -691,6 +691,52 @@ def test_owner_query_model(tmp):
           and durable_query["needs_reply"] and durable_query["replied"]
           and durable_query["delivery"] is None)
 
+def test_owner_pair_conversations(tmp):
+    from agent_bus.db import connect
+    from agent_bus.query import query_bootstrap, query_messages
+
+    db = fresh(tmp, "owner-pairs")
+    enroll(db, "aaaaaa-pair-alice", "alice")
+    enroll(db, "bbbbbb-pair-bob", "bob")
+    enroll(db, "cccccc-pair-carol", "carol")
+    run(db, "room", "create", "lab", "--session", "aaaaaa", "--members", "u2")
+    run(db, "post", "--room", "lab", "--session", "aaaaaa", "--body", "room note")
+    run(db, "send", "--to", "u2", "--session", "aaaaaa", "--body", "alice to bob")
+    run(db, "send", "--to", "u1", "--session", "bbbbbb", "--body", "bob to alice")
+    run(db, "send", "--to", "u2", "--session", "cccccc", "--body", "carol to bob")
+    conn = connect(db)
+    try:
+        pair = query_messages(conn, {"contact": "u2", "peer": "u1"})
+        pair_dm = query_messages(conn, {"contact": "u1", "peer": "u2", "kind": "dm"})
+        everything = query_messages(conn, {"contact": "u2"})
+        bootstrap = query_bootstrap(conn)
+        errors = []
+        for params in ({"peer": "u1"}, {"contact": "u1", "peer": "u1"},
+                       {"contact": "u1", "peer": "u2", "kind": "room"},
+                       {"contact": "u1", "peer": "r2"}):
+            try:
+                query_messages(conn, params)
+                errors.append(None)
+            except ValueError as exc:
+                errors.append(str(exc))
+    finally:
+        conn.close()
+    check("peer filter shows only the direct messages between that pair",
+          [item["body"] for item in pair["messages"]] == ["bob to alice", "alice to bob"]
+          and [item["body"] for item in pair_dm["messages"]] == ["bob to alice", "alice to bob"]
+          and pair["filters"]["peer"] == "u1"
+          and {item["body"] for item in everything["messages"]}
+          == {"alice to bob", "bob to alice", "carol to bob"})
+    check("peer filter rejects a missing contact, itself, rooms, and bad addresses",
+          all(errors) and len(errors) == 4)
+    conversations = bootstrap["conversations"]
+    check("bootstrap lists one entry per DM pair, most recent first",
+          [item["contacts"] for item in conversations] == [["u2", "u3"], ["u1", "u2"]]
+          and [item["message_count"] for item in conversations] == [1, 2]
+          and conversations[0]["last_from"] == "u3"
+          and conversations[1]["last_preview"] == "bob to alice")
+
+
 def test_claim_retire_and_eject(tmp):
     db = fresh(tmp, "lifecycle")
     target = enroll(db, "aaaaaa-old", "worker")
@@ -1449,6 +1495,7 @@ def main():
             test_room_resolution_and_follow_edges,
             test_room_history_search,
             test_owner_query_model,
+            test_owner_pair_conversations,
             test_outgoing_and_post_hint,
             test_claim_retire_and_eject,
             test_claim_fences_inflight_wait,
