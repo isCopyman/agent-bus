@@ -861,8 +861,14 @@ def test_schema6_in_place_migration(tmp):
 
     repair_db = fresh(tmp, "schema6-pre-release-rooms")
     enroll(repair_db, "repair-owner-session", "owner")
-    run(repair_db, "room", "create", "reusable", "--session", "repair")
-    run(repair_db, "room", "archive", "reusable", "--session", "repair")
+    enroll(repair_db, "repair-peer-session", "peer")
+    run(repair_db, "room", "create", "reusable", "--session", "repair-owner",
+        "--members", "u2")
+    original = run(repair_db, "post", "--room", "reusable", "--session", "repair-owner",
+                   "--body", "repair question", "--mention", "u2", "--ask")
+    run(repair_db, "post", "--room", "reusable", "--session", "repair-peer",
+        "--body", "repair answer", "--reply-to", str(original["post"]))
+    run(repair_db, "room", "archive", "reusable", "--session", "repair-owner")
     raw = sqlite3.connect(repair_db)
     raw.execute("PRAGMA foreign_keys=OFF")
     raw.executescript(
@@ -883,6 +889,14 @@ def test_schema6_in_place_migration(tmp):
         reports = repaired.execute(
             "SELECT kind FROM migration_reports WHERE kind='rooms-active-name-repair'"
         ).fetchall()
+        preserved = (
+            repaired.execute("SELECT COUNT(*) FROM room_members WHERE room_id=1").fetchone()[0],
+            repaired.execute("SELECT COUNT(*) FROM room_posts WHERE room_id=1").fetchone()[0],
+            repaired.execute("SELECT COUNT(*) FROM post_mentions WHERE post_id=?",
+                             (original["post"],)).fetchone()[0],
+            repaired.execute("SELECT COUNT(*) FROM room_posts WHERE reply_to_post=?",
+                             (original["post"],)).fetchone()[0],
+        )
         broken = repaired.execute("PRAGMA foreign_key_check").fetchall()
     finally:
         repaired.close()
@@ -894,12 +908,13 @@ def test_schema6_in_place_migration(tmp):
         ).fetchone()[0]
     finally:
         repaired_again.close()
-    replacement = run(repair_db, "room", "create", "reusable", "--session", "repair")
+    replacement = run(repair_db, "room", "create", "reusable", "--session", "repair-owner")
     check("schema 6 repairs pre-release global room-name uniqueness idempotently",
           any(row["name"] == "active_room_name" and row["unique"] and row["partial"]
               for row in indexes)
           and not any(row["origin"] == "u" for row in indexes)
           and len(reports) == report_count == 1 and not broken
+          and preserved == (2, 2, 1, 1)
           and replacement["room"] == "r2")
 
 
