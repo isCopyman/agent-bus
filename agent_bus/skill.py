@@ -215,15 +215,30 @@ Harness recipes:
   background task runs until `bus recv` exits and its completion notice wakes
   the agent. A foreground budget may auto-background; do not mistake that for a
   bus timeout.
-- **Codex:** run `bus recv` with `exec_command` and a short `yield_time_ms` so it
-  returns a session handle while the process stays alive; continue that exact
-  handle with empty `write_stdin` polls. `yield_time_ms` is not a kill and not a
-  no-mail result. Keep any shell hard timeout longer than the bus timeout.
-  Keep the current model turn open while parked: do not send a final response
-  announcing that you are waiting. A surviving process or `wait_active=true`
-  alone does not schedule another model turn. Keep awaiting the same handle;
-  when it returns a batch, process it and start the next receive. If interrupted
-  by the user, reconcile the old handle before starting another receiver.
+- **Codex (code mode):** park inside one `functions.exec` call with its polling
+  loop in JavaScript, not repeated model-issued `write_stdin`/`wait` calls:
+
+  ```javascript
+  // @exec: {"yield_time_ms": 14400000}
+  const chunks = [];
+  let r = await tools.exec_command({
+    cmd: "bus recv --wait --all --text --timeout 14400",
+    yield_time_ms: 30000
+  });
+  for (;;) {
+    if (r.output) chunks.push(r.output);
+    store("agent_bus_wait", {session_id: r.session_id, output: chunks.join("")});
+    if (r.session_id === undefined) break;
+    r = await tools.write_stdin({session_id: r.session_id, chars: "", yield_time_ms: 60000});
+  }
+  text({exit_code: r.exit_code, output: chunks.join("")});
+  ```
+
+  Keep the turn open and any shell hard timeout longer than the bus timeout.
+  On user interruption or an early exec yield, reconcile the live cell and
+  `load("agent_bus_wait")`/old handle before resuming or restarting. Preserve
+  accumulated output; never start a second receiver while the first may live.
+  A full empty bus timeout means silently re-arm, not final.
 - **Grok Build:** use `run_terminal_command` with `background: true` and omit the
   tool timeout (or use `timeout: 0`). A positive tool timeout is a kill
   backstop, not a polling interval; values such as 120000/145000 create fake
