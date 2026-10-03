@@ -1,6 +1,6 @@
 [project]
 name = "agent-bus"
-version = "0.8.3"
+version = "0.8.4"
 description = "durable contact, direct-message, and room bus for agent collaboration"
 readme = "README.md"
 license = {file = "LICENSE"}
