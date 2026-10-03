@@ -175,6 +175,10 @@ bus history --contact u9 --text            # their DMs + posts they sent / expli
 bus history --room r4 --text               # complete room history, even if you are not a member
 bus history --contact u9 --room r4 --text  # that person's interactions in this room
 bus history --kind all --search "design draft" --since 2026-10-01T00:00:00Z
+bus history --all --kind room --from u9 --search "design" --text
+bus history --around post:12 --text        # that post and its room context
+bus history --around dm:34 --text          # that DM and its two-person conversation
+bus history --room r4 --before post:12     # older room records
 ```
 
 Any enrolled contact may query any other contact or room under the existing
@@ -185,7 +189,10 @@ mentions, not every post in every room they belong to. Follow notifications are
 not duplicate chat messages. System-origin DMs are included; standalone delivery
 or system events without a chat ledger record are not a delivery audit trail.
 
-Without a scope, history defaults to your DMs. `--kind dm|room|all` narrows the
+Without a scope, history defaults to your DMs. `--all` explicitly selects all
+chat records in the bus and cannot combine with a contact, pair, or room scope.
+`--from uN` filters authors, unlike `--contact` which includes incoming records.
+`--kind dm|room|all` narrows the
 selected scope (or selects your room interactions). `--with` selects a DM pair
 and cannot combine with `--room`. `--search` uses ANDed, Unicode-casefolded literal
 terms across bodies and attachment filenames, not file contents; quote phrases.
@@ -195,6 +202,20 @@ Repeat the same filters with `--cursor <next_cursor>` for older results. Cursors
 use timestamp/type/ID ordering and initial per-ledger ID ceilings, excluding
 new inserts even with backdated timestamps; they are not snapshots of later
 name changes or delivery status updates.
+
+`--before dm:N|post:N` selects records strictly earlier than that record in the
+same timestamp/type/ID ordering; retain it with the other filters while paging.
+`--around dm:N|post:N` infers the DM pair or room, includes the target, and shows
+up to `--limit` records in chronological order. It cannot combine with scope,
+search, author, time, cursor, or before filters. Output explicitly reports whether
+older/newer context exists and, when addressable as a pair/room, gives query
+arguments to continue. Bodies are returned in full; limits bound record counts,
+not body length. Use the type prefix: DM IDs and room-post IDs are separate spaces.
+
+The old historical options of `read` are recognized only to return exit code 2,
+`history-required`, and suggested `history` arguments. They never query records
+or change state. This version deliberately does not silently redirect old queries;
+`history --all` is broader than the former current-room-membership search.
 
 JSON is default; `--text` is client-side formatting. `dm:N` and `post:N` are
 ledger references, **not** interchangeable with inbox IDs for `send --reply-to`.
@@ -217,7 +238,7 @@ bus room alias design reviewer --session <current-session>
 bus post --room design --body "Proposal" --mention reviewer --ask \
   --session <current-session>
 bus read --room design --session <current-session>
-bus read --search 'payment race' --room design --from u7 \
+bus history --search 'payment race' --room r4 --from u7 \
   --since 2026-09-01T00:00:00Z --session <current-session>
 bus post --room design --reply-to 12 --body "My answer" --session <current-session>
 ```
@@ -238,18 +259,9 @@ up is left to you.
 
 Unread reads use a two-step client-byte confirmation: the server returns an
 `advance_to` post ID, and the remote client marks it read only after the complete
-response and attachments arrive. Historical `--before` and `--around` reads do
-not move the cursor.
-
-`read --search <text>...` searches room-post bodies and attachment filenames.
-Shell-quote a phrase to keep it as one term; multiple terms must all match the
-same post. Omit `--room` to search every room where the caller is still a
-member, including archived rooms, or pass an archived room by `rN`. Results are
-newest first and may be narrowed with `--from uN`, `--since`, and `--until`;
-continue with `--before-hit`. Literal `%` and `_` are not wildcards. Search is
-read-only: it never advances room cursors, ACKs inbox items, or clears debt.
-It does not inspect attachment contents or direct messages. Unicode
-case-insensitive matching is best effort.
+response and attachments arrive. `read` only handles unread posts (default 50,
+maximum 200, oldest first). Use `history` for all past-record queries, including
+room search and context; it never moves this cursor.
 
 Room members are peers: any member may add members, rename, or archive. New
 members intentionally see the complete earlier history. Archived rooms remain

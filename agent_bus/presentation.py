@@ -10,8 +10,10 @@ def format_history(result, *, code=0):
         return "Unrecognized history result: " + _dump(result) + "\n"
     if not result.get("ok") or code:
         return f"Error (exit {code or 2}): " + _dump(result) + "\n"
-    lines = [f"History ({len(result.get('messages', []))}) | newest first | read-only",
+    lines = [f"History ({len(result.get('messages', []))}) | {result.get('order', 'newest-first')} | read-only",
              "Historical records only; use recv/owed to receive work and check reply obligations."]
+    if result.get("around"):
+        lines.append(f"Context around {result['around']} | more older={result['has_more_older']} | more newer={result['has_more_newer']}")
     for message in result.get("messages", []):
         sender = message["from"]
         stamp = datetime.fromtimestamp(message["created"], timezone.utc).isoformat()
@@ -36,6 +38,9 @@ def format_history(result, *, code=0):
         lines.append(result["attachment_hint"])
     if result.get("next_cursor"):
         lines.append("Next page: repeat the same filters with --cursor " + result["next_cursor"])
+    for key in ("older_query", "latest_query"):
+        if result.get(key):
+            lines.append(key + " (argv): " + _dump(result[key]))
     return "\n".join(lines) + "\n"
 
 

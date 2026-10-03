@@ -7,7 +7,7 @@ import sys
 
 from . import transport
 from .db import SchemaError, connect, connect_readonly, resolve_db
-from .history import cmd_history
+from .history import cmd_history, read_history_migration
 from .identity import (
     cmd_claim,
     cmd_contacts,
@@ -158,13 +158,17 @@ Run `bus COMMAND --help` for command-specific options.""")
     history.add_argument("--contact", help="any uN: DMs plus room posts sent by or explicitly mentioning them")
     history.add_argument("--with", dest="with_contact", help="DM pair: you (or --contact) and this uN")
     history.add_argument("--room", help="all history in rN; with --contact, only their interactions")
+    history.add_argument("--all", action="store_true", help="explicitly query the entire bus, not just your DMs")
     history.add_argument("--kind", choices=("dm", "room", "all"))
+    history.add_argument("--from", dest="author", help="filter by author uN")
     history.add_argument("--search", nargs="+", metavar="TEXT",
                          help="AND literal body/attachment-name terms; quote phrases")
     history.add_argument("--since", help="inclusive ISO-8601 time (naive=UTC) or Unix timestamp")
     history.add_argument("--until", help="inclusive ISO-8601 time (naive=UTC) or Unix timestamp")
     history.add_argument("--limit", type=int, default=50, help="1..200; default 50, newest first")
     history.add_argument("--cursor", help="next_cursor from the same filters")
+    history.add_argument("--before", help="exclude this dm:N/post:N and all later records")
+    history.add_argument("--around", help="dm:N/post:N with conversation context; only --limit/--text may accompany")
     history.add_argument("--text", action="store_true", help="readable client output instead of JSON")
 
     leave = sub.add_parser("leave", parents=[common])
@@ -204,18 +208,15 @@ Run `bus COMMAND --help` for command-specific options.""")
     post.add_argument("--reply-to", dest="reply_to_post", type=int)
     read = sub.add_parser("read", parents=[common])
     read.add_argument("--room")
-    mode = read.add_mutually_exclusive_group()
-    mode.add_argument("--unread", action="store_true")
-    mode.add_argument("--before", type=int)
-    mode.add_argument("--around", type=int)
-    mode.add_argument("--search", nargs="+", metavar="TEXT",
-                      help="search current room memberships; shell-quote phrases")
-    read.add_argument("--from", dest="author",
-                      help="search posts by stable author address uN")
-    read.add_argument("--since", help="search at/after ISO-8601 time or Unix timestamp")
-    read.add_argument("--until", help="search at/before ISO-8601 time or Unix timestamp")
-    read.add_argument("--before-hit", type=int,
-                      help="continue search before this globally unique post id")
+    read.add_argument("--unread", action="store_true", help="read unread posts (the default), then advance read position")
+    # Recognize old syntax for a precise, side-effect-free migration error only.
+    read.add_argument("--before", type=int, help=argparse.SUPPRESS)
+    read.add_argument("--around", type=int, help=argparse.SUPPRESS)
+    read.add_argument("--search", nargs="+", help=argparse.SUPPRESS)
+    read.add_argument("--from", dest="author", help=argparse.SUPPRESS)
+    read.add_argument("--since", help=argparse.SUPPRESS)
+    read.add_argument("--until", help=argparse.SUPPRESS)
+    read.add_argument("--before-hit", type=int, help=argparse.SUPPRESS)
     read.add_argument("--limit", type=int)
     mark_read = sub.add_parser("mark-read", parents=[common])
     mark_read.add_argument("--room", required=True)
@@ -294,6 +295,10 @@ def main():
     transport.configure_stdio_utf8()
     raw_argv = sys.argv[1:]
     args = build_parser().parse_args(raw_argv)
+    if args.cmd == "read":
+        migration = read_history_migration(args)
+        if migration:
+            raise SystemExit(_emit(migration, args))
     args.db = getattr(args, "db", None)
     args.session = getattr(args, "session", None) or _runtime_session()
     if args.cmd == "ui" and getattr(args, "read_only", False) \

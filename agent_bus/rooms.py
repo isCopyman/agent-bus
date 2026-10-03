@@ -2,11 +2,9 @@
 
 import json
 import os
-import shlex
 import re
 import sqlite3
 import time
-from datetime import datetime, timezone
 
 from .identity import (
     ensure_room,
@@ -362,249 +360,22 @@ def _post_dict(conn, row, actor_id):
     return out
 
 
-def _parse_search_time(value, field):
-    if value is None:
-        return None, None
-    try:
-        return float(value), None
-    except (TypeError, ValueError):
-        pass
-    try:
-        text = value.strip()
-        parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.timestamp(), None
-    except (AttributeError, OverflowError, ValueError):
-        return None, {"ok": False, "error": "bad-search-time", "field": field,
-                      "value": value,
-                      "detail": "use an ISO-8601 time or Unix timestamp"}
-
-
-def _attachment_names(raw):
-    if not raw:
-        return []
-    try:
-        entries = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return []
-    names = []
-    for item in entries if isinstance(entries, list) else []:
-        if isinstance(item, dict):
-            name = item.get("name")
-            if not name:
-                name = re.split(r"[\\/]", str(item.get("file") or ""))[-1]
-        elif isinstance(item, str):
-            name = re.split(r"[\\/]", item)[-1]
-        else:
-            name = None
-        if name:
-            names.append(str(name))
-    return names
-
-
-def _like_pattern(term):
-    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
-
-
-def _term_matches(term, body, names):
-    key = term.casefold()
-    return key in body.casefold() or any(key in name.casefold() for name in names)
-
-
-def _body_snippet(body, terms, width=400):
-    spans = []
-    for term in terms:
-        match = re.search(re.escape(term), body, re.IGNORECASE)
-        if match:
-            spans.append(match.span())
-    if not spans:
-        return None
-    match_start, match_end = min(spans, key=lambda span: span[0])
-    start = max(0, match_start - width // 2)
-    end = min(len(body), start + width)
-    if end - start < width:
-        start = max(0, end - width)
-    return {
-        "text": body[start:end],
-        "source_start": start,
-        "source_end": end,
-        "match_start": match_start - start,
-        "match_end": match_end - start,
-        "truncated_before": start > 0,
-        "truncated_after": end < len(body),
-    }
-
-
-def _search_hit(row, terms):
-    names = _attachment_names(row["attachments"])
-    attachment_matches = [
-        name for name in names if any(term.casefold() in name.casefold() for term in terms)
-    ]
-    out = {
-        "post": row["id"],
-        "room": f"r{row['room_id']}",
-        "room_name": row["room_name"],
-        "archived": row["room_archived"] is not None,
-        "from_contact": f"u{row['from_contact']}",
-        "from": row["author_name"] + (" (retired)" if row["author_retired"] else ""),
-        "created": row["created"],
-        "snippet": _body_snippet(row["body"], terms),
-        "attachment_matches": attachment_matches,
-    }
-    if row["reply_to_post"] is not None:
-        out["reply_to_post"] = row["reply_to_post"]
-    return out
-
-
-def _cmd_search(conn, args):
-    actor, error = require_contact(conn, args)
-    if error:
-        return error
-    try:
-        terms = [t for t in shlex.split(" ".join(args.search or []), posix=True) if t]
-    except ValueError:
-        conn.rollback()
-        return {"ok": False, "error": "bad-search-syntax",
-                "detail": "unbalanced quotes in --search"}
-    if not terms:
-        conn.rollback()
-        return {"ok": False, "error": "empty-search"}
-    if any(any(ord(ch) < 32 or ord(ch) == 127 for ch in term) for term in terms):
-        conn.rollback()
-        return {"ok": False, "error": "bad-search",
-                "detail": "search terms must not contain control characters"}
-    since, error = _parse_search_time(args.since, "since")
-    if error:
-        conn.rollback()
-        return error
-    until, error = _parse_search_time(args.until, "until")
-    if error:
-        conn.rollback()
-        return error
-    if since is not None and until is not None and since > until:
-        conn.rollback()
-        return {"ok": False, "error": "bad-search-range",
-                "detail": "--since must not be later than --until"}
-    author_id = None
-    if args.author:
-        match = re.fullmatch(r"u([1-9][0-9]*)", args.author, re.IGNORECASE)
-        if not match:
-            conn.rollback()
-            return {"ok": False, "error": "bad-search-author",
-                    "detail": "--from requires a stable uN contact address"}
-        author_id = int(match.group(1))
-        if conn.execute("SELECT 1 FROM contacts WHERE id=?", (author_id,)).fetchone() is None:
-            conn.rollback()
-            return {"ok": False, "error": "unknown-contact", "target": args.author}
-    if args.before_hit is not None and args.before_hit <= 0:
-        conn.rollback()
-        return {"ok": False, "error": "bad-before-hit"}
-
-    room = None
-    if args.room:
-        room = find_room(conn, args.room)
-        if not room:
-            conn.rollback()
-            return {"ok": False, "error": "unknown-room", "room": args.room}
-        member = membership(conn, room["id"], actor["contact_id"])
-        if not member or member["left_at"] is not None:
-            conn.rollback()
-            return {"ok": False, "error": "not-room-member", "room": f"r{room['id']}"}
-
-    sql = (
-        "SELECT p.*,r.name AS room_name,r.archived_at AS room_archived,"
-        "c.display_name AS author_name,c.retired_at AS author_retired "
-        "FROM room_posts p JOIN rooms r ON r.id=p.room_id "
-        "JOIN room_members scope ON scope.room_id=p.room_id "
-        "JOIN contacts c ON c.id=p.from_contact "
-        "WHERE scope.contact_id=? AND scope.left_at IS NULL"
-    )
-    params = [actor["contact_id"]]
-    if room:
-        sql += " AND p.room_id=?"
-        params.append(room["id"])
-    if author_id is not None:
-        sql += " AND p.from_contact=?"
-        params.append(author_id)
-    if since is not None:
-        sql += " AND p.created>=?"
-        params.append(since)
-    if until is not None:
-        sql += " AND p.created<=?"
-        params.append(until)
-    if args.before_hit is not None:
-        sql += " AND p.id<?"
-        params.append(args.before_hit)
-    for term in terms:
-        # SQLite LOWER is ASCII-only, and attachment JSON may escape Unicode
-        # filenames. Use SQL only as a safe coarse filter; Python below is the
-        # source of truth for casefolded body and decoded-filename matches.
-        if term.isascii():
-            sql += (" AND (LOWER(p.body) LIKE LOWER(?) ESCAPE '\\' OR "
-                    "p.attachments IS NOT NULL)")
-            params.append(_like_pattern(term))
-    sql += " ORDER BY p.id DESC"
-
-    limit = max(1, min(args.limit if args.limit is not None else 20, 100))
-    hits = []
-    cursor = conn.execute(sql, params)
-    while len(hits) <= limit:
-        rows = cursor.fetchmany(200)
-        if not rows:
-            break
-        for row in rows:
-            names = _attachment_names(row["attachments"])
-            if all(_term_matches(term, row["body"], names) for term in terms):
-                hits.append(_search_hit(row, terms))
-                if len(hits) > limit:
-                    break
-    conn.commit()
-    more = len(hits) > limit
-    hits = hits[:limit]
-    result = {
-        "ok": True,
-        "mode": "search",
-        "query": terms,
-        "scope": f"r{room['id']}" if room else "all-current-rooms",
-        "hits": hits,
-    }
-    if more and hits:
-        result["next_before_hit"] = hits[-1]["post"]
-    return result
-
-
 def cmd_read(conn, args):
-    if args.search is not None:
-        return _cmd_search(conn, args)
-    if any(value is not None for value in
-           (args.author, args.since, args.until, args.before_hit)):
-        return {"ok": False, "error": "search-option-without-search"}
+    from .history import read_history_migration
+    migration = read_history_migration(args)
+    if migration:
+        return migration
     if not args.room:
         return {"ok": False, "error": "room-required",
-                "detail": "ordinary read requires --room; omit it only with --search"}
+                "detail": "read requires --room; use history to query past records"}
     actor, room, member, error = _require_member(conn, args, allow_archived=True)
     if error:
         return error
     limit = max(1, min(args.limit if args.limit is not None else 50, 200))
-    if args.before is not None:
-        rows = conn.execute("SELECT * FROM room_posts WHERE room_id=? AND id<? "
-                            "ORDER BY id DESC LIMIT ?", (room["id"], args.before, limit)).fetchall()[::-1]
-        advance_to = None
-    elif args.around is not None:
-        half = max(1, limit // 2)
-        before = conn.execute("SELECT * FROM room_posts WHERE room_id=? AND id<=? "
-                              "ORDER BY id DESC LIMIT ?", (room["id"], args.around, half)).fetchall()[::-1]
-        after = conn.execute("SELECT * FROM room_posts WHERE room_id=? AND id>? "
-                             "ORDER BY id LIMIT ?", (room["id"], args.around, limit-len(before))).fetchall()
-        rows = [*before, *after]
-        advance_to = None
-    else:
-        rows = conn.execute("SELECT * FROM room_posts WHERE room_id=? AND id>? "
-                            "ORDER BY id LIMIT ?",
-                            (room["id"], member["last_read_post_id"], limit)).fetchall()
-        advance_to = rows[-1]["id"] if rows else None
+    rows = conn.execute("SELECT * FROM room_posts WHERE room_id=? AND id>? "
+                        "ORDER BY id LIMIT ?",
+                        (room["id"], member["last_read_post_id"], limit)).fetchall()
+    advance_to = rows[-1]["id"] if rows else None
     conn.commit()
     result = {"ok": True, **_room_ref(room),
               "posts": [_post_dict(conn, row, actor["contact_id"]) for row in rows]}

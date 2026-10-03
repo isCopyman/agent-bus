@@ -87,6 +87,68 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(self.refs(self.query("--contact", "u2", "--room", "r1")), ["post:2", "post:1"])
         self.assertEqual(self.refs(self.query("--kind", "room")), [])
 
+    def test_all_is_explicit_and_author_filter_is_not_recipient_filter(self):
+        self.assertEqual(self.refs(self.query("--all")),
+                         ["post:3", "post:2", "post:1", "dm:3", "dm:2", "dm:1", "dm:4"])
+        self.assertEqual(self.refs(self.query("--all", "--from", "u2")), ["post:1", "dm:3", "dm:2"])
+        self.assertEqual(self.refs(self.query("--all", "--kind", "room", "--from", "u3")),
+                         ["post:3", "post:2"])
+        self.assertEqual(self.refs(self.query("--from", "u3")), [])
+        for flag, value in (("--contact", "u2"), ("--with", "u2"), ("--room", "r1")):
+            self.assertFalse(self.query("--all", flag, value)["ok"])
+
+    def test_before_uses_typed_composite_key_and_paginates(self):
+        expected = ["post:1", "dm:3", "dm:2", "dm:1", "dm:4"]
+        self.assertEqual(self.refs(self.query("--all", "--before", "post:2")), expected)
+        first = self.query("--all", "--before", "post:2", "--limit", 2)
+        second = self.query("--all", "--before", "post:2", "--limit", 3, "--cursor", first["next_cursor"])
+        self.assertEqual(self.refs(first) + self.refs(second), expected)
+        self.assertFalse(self.query("--all", "--cursor", first["next_cursor"])["ok"])
+        for value in ("1", "post:999", "dm:0", "post:1 OR 1=1"):
+            self.assertFalse(self.query("--before", value)["ok"])
+
+    def test_around_infers_conversation_orders_and_never_consumes(self):
+        before = self.snapshot()
+        self.assertEqual(self.refs(self.query("--around", "post:2")), ["post:1", "post:2", "post:3"])
+        self.assertEqual(self.refs(self.query("--around", "dm:1")), ["dm:1", "dm:2"])
+        self.assertEqual(self.refs(self.query("--around", "dm:3")), ["dm:3"])
+        self.assertEqual(self.refs(self.query("--around", "dm:4")), ["dm:4"])
+        one = self.query("--around", "post:2", "--limit", 1)
+        self.assertEqual(self.refs(one), ["post:2"])
+        self.assertTrue(one["has_more_older"])
+        self.assertTrue(one["has_more_newer"])
+        self.assertEqual(one["older_query"], ["bus", "history", "--room", "r1", "--before", "post:2"])
+        self.assertIn("oldest-first", format_history(one))
+        self.assertIn("more newer=True", format_history(one))
+        self.assertEqual(self.refs(self.query("--around", "post:3", "--limit", 2)), ["post:2", "post:3"])
+        self.assertEqual(self.refs(self.query("--around", "post:1", "--limit", 2)), ["post:1", "post:2"])
+        for flags in [("--all",), ("--contact", "u2"), ("--room", "r1"), ("--with", "u2"),
+                      ("--search", "x"), ("--from", "u2"), ("--since", 0), ("--until", 200),
+                      ("--before", "post:3"), ("--cursor", "x"), ("--kind", "room")]:
+            self.assertFalse(self.query("--around", "post:2", *flags)["ok"], flags)
+        for value in ("1", "dm:999", "post:0"):
+            self.assertFalse(self.query("--around", value)["ok"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_old_read_queries_fail_before_db_open_network_or_enrollment(self):
+        env = clean_env()
+        missing = Path(self.temp.name) / "must-not-create" / "bus.db"
+        env.update({"BUS_SERVER_INTERNAL": "1", "BUS_DB": str(missing)})
+        for flag, value in (("--before", "2"), ("--around", "2"), ("--search", "中文"),
+                            ("--from", "u2"), ("--since", "0"), ("--until", "100"),
+                            ("--before-hit", "2")):
+            proc = subprocess.run([sys.executable, BUS, "read", flag, value],
+                                  env=env, capture_output=True, timeout=10)
+            self.assertEqual(proc.returncode, 2)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["error"], "history-required")
+            self.assertEqual(result["suggested_argv"][:2], ["bus", "history"])
+            self.assertFalse(missing.parent.exists())
+        help_output = subprocess.run([sys.executable, BUS, "read", "--help"],
+                                     env=env, capture_output=True, timeout=10).stdout.decode()
+        self.assertNotIn("--search", help_output)
+        self.assertNotIn("--before", help_output)
+
     def test_acked_gc_retired_archived_and_system_records_survive(self):
         message = self.query("--with", "u2")["messages"][1]
         self.assertEqual(message["delivery"]["inbox_id"], 11)

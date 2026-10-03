@@ -4,9 +4,67 @@ import hashlib
 import json
 import math
 import re
+import shlex
+from datetime import datetime, timezone
 
 from .identity import actor_error, binding_matches, session_arg
-from .rooms import _parse_search_time
+
+
+def read_history_migration(args):
+    """Reject obsolete syntax before opening a DB or contacting the daemon."""
+    names = ("before", "around", "search", "author", "since", "until", "before_hit")
+    if not any(getattr(args, name, None) is not None for name in names):
+        return None
+    argv = ["bus", "history"]
+    if args.around is not None:
+        argv += ["--around", f"post:{args.around}"]
+    else:
+        # No implied global scope: offer it explicitly in the suggested command.
+        argv += ["--room", args.room] if args.room else ["--all", "--kind", "room"]
+        for source, dest in (("author", "--from"), ("since", "--since"), ("until", "--until")):
+            if getattr(args, source, None) is not None:
+                argv += [dest, str(getattr(args, source))]
+        if args.search:
+            argv += ["--search", *args.search]
+        before = args.before if args.before is not None else args.before_hit
+        if before is not None:
+            argv += ["--before", f"post:{before}"]
+    if args.limit is not None:
+        argv += ["--limit", str(args.limit)]
+    result = {"ok": False, "error": "history-required",
+            "detail": "read only consumes unread room posts; use history for past records",
+            "hint": shlex.join(argv), "suggested_argv": argv,
+            "scope_note": "history uses stable rN/uN addresses and is not limited by room membership; --all is explicit"}
+    if args.room and args.around is None and not re.fullmatch(r"r[1-9][0-9]*", args.room, re.IGNORECASE):
+        result["room_resolution_required"] = "Use bus rooms to replace the old room name with its rN address."
+    return result
+
+
+def _parse_time(value):
+    if value is None:
+        return None
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        stamp = parsed.timestamp()
+    if not math.isfinite(stamp):
+        raise ValueError("time must be finite")
+    return stamp
+
+
+def _ledger_ref(conn, value):
+    match = re.fullmatch(r"(dm|post):([1-9][0-9]*)", value or "")
+    if not match or len(match[2]) > 18:
+        raise ValueError("use an unambiguous ledger reference: dm:N or post:N")
+    kind = "dm" if match[1] == "dm" else "room"
+    table = "direct_messages" if kind == "dm" else "room_posts"
+    row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (int(match[2]),)).fetchone()
+    if row is None:
+        raise ValueError("unknown ledger reference: " + value)
+    return row, kind
 
 
 def _error(code, detail):
@@ -78,17 +136,29 @@ def cmd_history(conn, args):
         return error
     actor = binding_matches(conn, session_arg(args))[0]["contact_id"]
     try:
+        if args.around is not None:
+            if (args.all or any(getattr(args, name) is not None for name in
+                    ("contact", "with_contact", "room", "kind", "author", "search",
+                     "since", "until", "cursor", "before"))):
+                raise ValueError("--around infers its conversation; combine only with --limit/--text")
+            if not 1 <= args.limit <= 200:
+                raise ValueError("--limit must be between 1 and 200")
+            return _around(conn, args)
         target = _address(conn, args.contact, "u", "contacts") if args.contact else None
         peer = _address(conn, args.with_contact, "u", "contacts") if args.with_contact else None
         room = _address(conn, args.room, "r", "rooms") if args.room else None
+        author = _address(conn, args.author, "u", "contacts") if args.author else None
+        if args.all and any(value is not None for value in (target, peer, room)):
+            raise ValueError("--all cannot be combined with --contact/--with/--room")
         if peer is not None and room is not None:
             raise ValueError("--with cannot be combined with --room")
         if not 1 <= args.limit <= 200:
             raise ValueError("--limit must be between 1 and 200")
         times = []
         for field in ("since", "until"):
-            value, error = _parse_search_time(getattr(args, field), field)
-            if error or (value is not None and not math.isfinite(value)):
+            try:
+                value = _parse_time(getattr(args, field))
+            except (ValueError, OverflowError, OSError):
                 raise ValueError(f"--{field} requires a finite Unix timestamp or ISO-8601 time")
             times.append(value)
         since, until = times
@@ -100,17 +170,22 @@ def cmd_history(conn, args):
         if any(any(ord(ch) < 32 or ord(ch) == 127 for ch in term) for term in terms):
             raise ValueError("--search terms must not contain control characters")
         # A bare query means my DMs; an explicit kind can select my room interactions.
-        kind = args.kind or ("dm" if peer is not None or not (target or room) else "all")
+        kind = args.kind or ("dm" if peer is not None or not (target or room or args.all) else "all")
         if (peer is not None and kind == "room") or (room is not None and kind == "dm"):
             raise ValueError("--kind conflicts with the selected conversation")
         if room is not None:
             kind = "room"
         if peer is not None:
             kind = "dm"
-        if target is None and room is None:
+        if target is None and room is None and not args.all:
             target = actor
         filters = {"contact": target, "with": peer, "room": room, "kind": kind,
-                   "search": terms, "since": since, "until": until}
+                   "search": terms, "since": since, "until": until,
+                   "from": author, "all": args.all, "before": args.before}
+        before_key = None
+        if args.before is not None:
+            before_row, before_kind = _ledger_ref(conn, args.before)
+            before_key = [before_row["created"], before_kind, before_row["id"]]
         scope = hashlib.sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()
         caps, key = _decode_cursor(args.cursor, scope) if args.cursor else (None, None)
     except ValueError as exc:
@@ -149,6 +224,9 @@ def cmd_history(conn, args):
                 parameters.extend((target, target))
             selections.append(sql)
         sql = "SELECT * FROM (" + " UNION ALL ".join(selections) + ") WHERE 1=1"
+        if author is not None:
+            sql += " AND from_contact=?"
+            parameters.append(author)
         if since is not None:
             sql += " AND created>=?"
             parameters.append(since)
@@ -158,6 +236,9 @@ def cmd_history(conn, args):
         if key is not None:
             sql += " AND (created,kind,id)<(?,?,?)"
             parameters.extend(key)
+        if before_key is not None:
+            sql += " AND (created,kind,id)<(?,?,?)"
+            parameters.extend(before_key)
         sql += " ORDER BY created DESC,kind DESC,id DESC"
         hits = []
         for row in conn.execute(sql, parameters):
@@ -178,6 +259,51 @@ def cmd_history(conn, args):
             last = hits[-1][0]
             result["next_cursor"] = _encode_cursor(scope, caps, [last["created"], last["kind"], last["id"]])
         if any(item["attachments"] for item in messages):
+            result["attachment_hint"] = "Metadata only; use the owner console (bus ui) to inspect/download files."
+        return result
+    finally:
+        conn.rollback()
+
+
+def _around(conn, args):
+    conn.execute("BEGIN")
+    try:
+        center, kind = _ledger_ref(conn, args.around)
+        if kind == "room":
+            select = ("SELECT 'room' AS kind,id,created,from_contact,NULL AS to_contact,room_id,"
+                      "body,attachments,reply_to_post AS reply_id,0 AS needs_reply FROM room_posts")
+            where = "room_id=?"
+            params = [center["room_id"]]
+            scope_argv = ["--room", f"r{center['room_id']}"]
+        else:
+            select = ("SELECT 'dm' AS kind,id,created,from_contact,to_contact,NULL AS room_id,"
+                      "body,attachments,in_reply_to AS reply_id,needs_reply FROM direct_messages")
+            # IS rather than = preserves NULL/system-origin conversations.
+            where = "((from_contact IS ? AND to_contact IS ?) OR (from_contact IS ? AND to_contact IS ?))"
+            params = [center["from_contact"], center["to_contact"], center["to_contact"], center["from_contact"]]
+            scope_argv = (["--contact", f"u{center['from_contact']}", "--with", f"u{center['to_contact']}"]
+                          if center["from_contact"] is not None else None)
+        older = conn.execute(select + " WHERE " + where + " AND (created,id)<=(?,?) "
+                             "ORDER BY created DESC,id DESC LIMIT ?",
+                             [*params, center["created"], center["id"], args.limit + 1]).fetchall()
+        newer = conn.execute(select + " WHERE " + where + " AND (created,id)>(?,?) "
+                             "ORDER BY created,id LIMIT ?",
+                             [*params, center["created"], center["id"], args.limit + 1]).fetchall()
+        older_count = min(len(older), (args.limit + 1) // 2)
+        newer_count = min(len(newer), args.limit - older_count)
+        older_count = min(len(older), args.limit - newer_count)
+        rows = [*older[:older_count][::-1], *newer[:newer_count]]
+        messages = [_message(conn, row, _attachments(row["attachments"])) for row in rows]
+        result = {"ok": True, "mode": "history", "order": "oldest-first", "read_only": True,
+                  "around": args.around, "messages": messages,
+                  "has_more_older": len(older) > older_count,
+                  "has_more_newer": len(newer) > newer_count,
+                  "has_more": len(older) > older_count or len(newer) > newer_count}
+        if result["has_more_older"] and scope_argv:
+            result["older_query"] = ["bus", "history", *scope_argv, "--before", messages[0]["ref"]]
+        if result["has_more_newer"] and scope_argv:
+            result["latest_query"] = ["bus", "history", *scope_argv]
+        if any(message["attachments"] for message in messages):
             result["attachment_hint"] = "Metadata only; use the owner console (bus ui) to inspect/download files."
         return result
     finally:

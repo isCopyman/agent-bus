@@ -99,12 +99,11 @@ console can inspect all persisted DMs. Do not send secrets through either route.
 ## ROOMS
 
 - Use `bus rooms` and `bus room info <room>` for factual membership/unread data.
-- `bus read --room <room>` advances read position only after all bytes and
-  attachments reach the client. Historical `--before/--around` reads do not.
-- `bus read --search <text>... [--room <room>]` searches only current room
-  memberships (including archived rooms), across post bodies and attachment
-  filenames. It never advances reads, ACKs inbox items, or clears debt. Search
-  does not include attachment contents or DMs; use `--around <post>` for context.
+- `bus read --room <room>` consumes unread posts and advances read position
+  only after all bytes and attachments reach the client.
+- Use `bus history --room rN` (or `--contact uN` / `--with uN`) for past records;
+  `--all` explicitly searches the whole bus, and `--around post:N|dm:N` shows
+  context. History never advances reads, ACKs inbox items, or clears debt.
 - Text that looks like `@name` is inert. Notify with `--mention`; add `--ask`
   to track a reply (visible to both sides, never nagged automatically) only
   when you genuinely need an answer. `--ask` requires a mention.
@@ -177,12 +176,15 @@ Rooms store each post once. Mentions are recipient snapshots; `all` expands at
 post time. New members intentionally see full history. Follow notifications
 coalesce while unclaimed and never replace the room ledger.
 
-`bus read --search <text>...` is a read-only view over room history. Omit
-`--room` to search all current memberships, including archived rooms. Multiple
-terms are ANDed; shell-quote phrases. Filters include `--from uN`, `--since`,
-`--until`, and `--before-hit`. It searches post bodies and attachment filenames,
-not attachment contents or DMs, and never advances a room cursor or changes
-inbox/debt state.
+`bus history --search <text>...` is the only historical query path. Its default
+scope is your DMs; select `--room rN`, `--contact uN`, `--with uN`, or explicitly
+`--all`. Multiple terms are ANDed; shell-quote phrases. Filters include
+`--from uN`, `--since`, `--until`, `--before post:N|dm:N`, and `--cursor` for
+pagination. `--around post:N|dm:N` infers the conversation and shows context;
+combine it only with `--limit` and `--text`. History searches chat bodies and
+attachment filenames, not attachment contents, and never advances a room
+cursor or changes inbox/debt state. Any contact may query any record under
+the existing local trust model; attachment files are not downloaded.
 """,
     "waiting.md": """
 # Waiting recipes
