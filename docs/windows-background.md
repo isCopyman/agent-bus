@@ -26,12 +26,19 @@ Run Install as the same Windows user (elevate that user if required), pointing t
 
 Install copies the manager and worker into `~/.agent-bus/windows`; repository
 moves do not invalidate the installed task. `bus.db` and `token` must already
-exist. The listener remains `127.0.0.1:7777`; client settings are unchanged.
+exist. Install creates a separate owner-only `admin-token` when absent; it is
+used by `bus ui` only and is never sent to agents. The listener remains
+`127.0.0.1:7777`; client settings are unchanged.
 Double-click `start_bus_background.cmd`, `stop_bus_background.cmd`, or
 `status_bus_background.cmd` in that installed directory for manual control.
 The command window is only a short-lived client; the actual daemon has no window.
 Log: `~/.agent-bus/windows-background.log`. No automatic login/boot trigger is
 installed. Task execution has no three-day time limit or battery-stop setting.
+
+After Start, run `bus ui` for the communication explorer. On first use it
+creates the durable local `Owner` contact when needed and joins that contact to
+all active rooms, so the composer works without separate enrolment or room-add
+commands. Use `bus ui --read-only` to inspect without a human writer.
 
 Repeated Start uses the existing healthy task (`IgnoreNew`). An occupied port
 from an unmanaged daemon fails closed instead of killing/adopting that daemon.

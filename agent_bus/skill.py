@@ -84,9 +84,13 @@ not a transferable address.
   are readable but immutable.
 - Continue in the room where you were mentioned. When handing work onward, post
   the result there, mention the actual next owner once, and include relevant
-  post IDs. If a prerequisite has not arrived, acknowledge once with
-  `--reply-to` but do not mention others or poll. Use `--ask` only for real work
-  or a required answer; never repeatedly mention someone for the same item.
+  post IDs. Read the whole delivered batch and current room context before
+  acting because a request and its prerequisite may arrive together. If the
+  prerequisite is already present, work without an extra acknowledgement. If
+  it is still missing, post one unmentioned progress note without `--reply-to`;
+  a linked reply means the requested result is delivered and clears the debt.
+  Use `--ask` only for real work or a required answer; never repeatedly mention
+  someone for the same item.
 
 ## WAITING
 
@@ -177,10 +181,16 @@ wake. Queued mail remains durable.
 # Daemon operations
 
 One daemon owns one local SQLite database and blob directory. Use token auth;
-public endpoints require TLS/VPN. Version 0.7 uses protocol 7/schema 5. An
+public endpoints require TLS/VPN. Version 0.8 uses protocol 8/schema 6. An
 existing schema-4 contact database is
-upgraded automatically in one transaction when 0.7 starts; back it up before
+upgraded automatically through the supported migrations when 0.8 starts; back it up before
 the package/daemon upgrade. Schema-3 still requires the explicit legacy import.
+
+The owner may open the human query console with `bus ui`. It provisions one
+durable local human contact when needed, keeps it in active rooms, and allows
+ordinary room posting without a separate enrol/add ceremony. Use
+`bus ui --read-only` to inspect without attaching that writer. Agents must not
+request, copy, or expose the separate owner UI token; use normal bus commands.
 
 Run `bus setup --scope global` after package upgrades. Hooks are optional and
 must be installed explicitly. CLI stdout/stderr is UTF-8.

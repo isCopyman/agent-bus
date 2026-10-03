@@ -8,12 +8,13 @@ import traceback
 
 def server_arguments(data_dir, port):
     root = Path(data_dir).resolve()
-    for name in ("bus.db", "token"):
+    for name in ("bus.db", "token", "admin-token"):
         if not (root / name).is_file():
             raise FileNotFoundError(f"Existing {name} required in {root}")
     return ["bus", "serve", "--db", str(root / "bus.db"),
             "--listen", "127.0.0.1", "--port", str(port),
-            "--token-file", str(root / "token")]
+            "--token-file", str(root / "token"),
+            "--admin-token-file", str(root / "admin-token")]
 
 
 def ensure_port_free(port):

@@ -23,10 +23,11 @@ def cmd_import_legacy(target, args):
     occupied = sum(target.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                    for table in ("contacts", "contact_bindings", "claim_audit", "rooms",
                                  "room_members", "room_posts", "post_mentions", "inbox_items",
-                                 "legacy_imports", "contact_title_history", "migration_reports"))
+                                 "direct_messages", "legacy_imports", "contact_title_history",
+                                 "migration_reports"))
     if occupied:
         return {"ok": False, "error": "target-not-empty",
-                "detail": "import-legacy requires an empty schema-5 database"}
+                "detail": "import-legacy requires an empty schema-6 database"}
     source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
     source.row_factory = sqlite3.Row
     try:
@@ -144,17 +145,31 @@ def cmd_import_legacy(target, args):
                 continue
             acked = (row["acked_at"] if "acked_at" in message_cols else row["consumed_at"])
             target.execute(
+                "INSERT INTO direct_messages(id,from_contact,to_contact,body,attachments,"
+                "needs_reply,in_reply_to,created) VALUES(?,?,?,?,?,?,?,?)",
+                (row["id"], sender, recipient, row["body"], row["attachments"],
+                 row["needs_reply"], None, row["created"]),
+            )
+            target.execute(
                 "INSERT INTO inbox_items(id,to_contact,kind,from_contact,body,attachments,"
-                "needs_reply,in_reply_to,created,claimed_at,lease_until,acked_at,attempts,abandoned_at) "
-                "VALUES(?,?,'dm',?,?,?,?,?,?,NULL,NULL,?,?,?)",
+                "needs_reply,in_reply_to,dm_id,created,claimed_at,lease_until,acked_at,attempts,abandoned_at) "
+                "VALUES(?,?,'dm',?,?,?,?,?,?,?,NULL,NULL,?,?,?)",
                 (row["id"], recipient, sender, row["body"], row["attachments"],
-                 row["needs_reply"], row["in_reply_to"], row["created"], acked,
+                 row["needs_reply"], row["in_reply_to"], row["id"], row["created"], acked,
                  row["attempts"] if "attempts" in message_cols else (1 if acked else 0),
                  row["abandoned_at"] if "abandoned_at" in message_cols else None))
             report["messages"] += 1
+        target.execute(
+            "UPDATE direct_messages SET in_reply_to=(SELECT i.in_reply_to FROM inbox_items i "
+            "WHERE i.dm_id=direct_messages.id) WHERE EXISTS (SELECT 1 FROM inbox_items i "
+            "JOIN direct_messages parent ON parent.id=i.in_reply_to "
+            "WHERE i.dm_id=direct_messages.id)"
+        )
         max_id = target.execute("SELECT COALESCE(MAX(id),0) FROM inbox_items").fetchone()[0]
         target.execute("DELETE FROM sqlite_sequence WHERE name='inbox_items'")
         target.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('inbox_items',?)", (max_id,))
+        target.execute("DELETE FROM sqlite_sequence WHERE name='direct_messages'")
+        target.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('direct_messages',?)", (max_id,))
         target.execute("INSERT INTO legacy_imports(id,source_path,imported_at) VALUES(1,?,?)",
                        (source_path, time.time()))
         target.commit()

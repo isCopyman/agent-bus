@@ -25,14 +25,24 @@ class WindowsLauncherTests(unittest.TestCase):
                 worker.server_arguments(root, 7777)
             self.assertFalse((Path(root) / "token").exists())
 
+    def test_missing_admin_token_fails_without_creating_one(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "bus.db").touch()
+            (Path(root) / "token").write_text("synthetic-network-secret")
+            with self.assertRaises(FileNotFoundError):
+                worker.server_arguments(root, 7777)
+            self.assertFalse((Path(root) / "admin-token").exists())
+
     def test_arguments_preserve_spaces_and_do_not_embed_token(self):
         with tempfile.TemporaryDirectory(prefix="bus test ") as root:
             (Path(root) / "bus.db").touch()
             (Path(root) / "token").write_text("synthetic-secret")
+            (Path(root) / "admin-token").write_text("synthetic-admin-secret")
             args = worker.server_arguments(root, 7777)
             self.assertEqual(args[args.index("--listen")+1], "127.0.0.1")
             self.assertEqual(args[args.index("--db")+1], str(Path(root).resolve()/"bus.db"))
             self.assertNotIn("synthetic-secret", " ".join(args))
+            self.assertNotIn("synthetic-admin-secret", " ".join(args))
 
     def test_occupied_port_refuses_second_daemon(self):
         with socket.socket() as server:

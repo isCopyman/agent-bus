@@ -52,6 +52,8 @@ def _item_dict(conn, row, project=None):
         "to": recipient, "from": sender,
         "body": row["body"], "created": row["created"],
     }
+    if "dm_id" in row.keys() and row["dm_id"] is not None:
+        out["dm_id"] = row["dm_id"]
     if row["attachments"]:
         raw = json.loads(row["attachments"])
         out["attachments"] = [{"file": item} if isinstance(item, str) else item for item in raw]
@@ -89,8 +91,8 @@ def _owed_rows(conn, contact_id):
     return conn.execute(
         "SELECT i.* FROM inbox_items i WHERE i.to_contact=? AND i.needs_reply=1 "
         "AND i.acked_at IS NOT NULL AND i.abandoned_at IS NULL "
-        "AND ((i.kind='dm' AND NOT EXISTS (SELECT 1 FROM inbox_items r "
-        "WHERE r.kind='dm' AND r.in_reply_to=i.id AND r.from_contact=i.to_contact "
+        "AND ((i.kind='dm' AND NOT EXISTS (SELECT 1 FROM direct_messages r "
+        "WHERE r.in_reply_to=i.dm_id AND r.from_contact=i.to_contact "
         "AND r.to_contact=i.from_contact)) OR "
         "(i.kind='mention' AND NOT EXISTS (SELECT 1 FROM room_posts p "
         "WHERE p.room_id=i.room_id AND p.reply_to_post=i.post_id "
@@ -183,15 +185,25 @@ def cmd_send(conn, args):
         conn.rollback()
         return {"ok": False, "error": "attachment-not-found", "detail": str(exc)}
     needs_reply = 0 if (args.notify or (args.reply_to and not args.force_needs_reply)) else 1
+    created = _now()
+    reply_to_dm = ((original["dm_id"] or original["id"])
+                   if args.reply_to else None)
+    dm_cur = conn.execute(
+        "INSERT INTO direct_messages(from_contact,to_contact,body,attachments,needs_reply,"
+        "in_reply_to,created) VALUES(?,?,?,?,?,?,?)",
+        (actor["contact_id"], target["id"], args.body, attachments,
+         needs_reply, reply_to_dm, created),
+    )
     cur = conn.execute(
         "INSERT INTO inbox_items(to_contact,kind,from_contact,body,attachments,needs_reply,"
-        "in_reply_to,created) VALUES(?,'dm',?,?,?,?,?,?)",
+        "in_reply_to,dm_id,created) VALUES(?,'dm',?,?,?,?,?,?,?)",
         (target["id"], actor["contact_id"], args.body, attachments,
-         needs_reply, args.reply_to, _now()),
+         needs_reply, args.reply_to, dm_cur.lastrowid, created),
     )
     conn.commit()
     item = {"to": _contact_label(conn, target["id"], target_room),
-            "to_contact": f"u{target['id']}", "msgid": cur.lastrowid}
+            "to_contact": f"u{target['id']}", "msgid": cur.lastrowid,
+            "dm_id": dm_cur.lastrowid}
     out = {"ok": True, "sent": [item]}
     try:
         presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
@@ -417,14 +429,14 @@ def cmd_gc(conn, args):
         "DELETE FROM inbox_items WHERE (abandoned_at IS NOT NULL AND abandoned_at<?) OR "
         "(acked_at IS NOT NULL AND acked_at<? AND needs_reply=0) OR "
         "(acked_at IS NOT NULL AND acked_at<? AND needs_reply=1 AND "
-        "((kind='dm' AND EXISTS (SELECT 1 FROM inbox_items r WHERE r.in_reply_to=inbox_items.id "
+        "((kind='dm' AND EXISTS (SELECT 1 FROM direct_messages r WHERE r.in_reply_to=inbox_items.dm_id "
         "AND r.from_contact=inbox_items.to_contact AND r.to_contact=inbox_items.from_contact)) OR "
         "(kind='mention' AND EXISTS (SELECT 1 FROM room_posts p WHERE p.room_id=inbox_items.room_id "
         "AND p.reply_to_post=inbox_items.post_id AND p.from_contact=inbox_items.to_contact))))",
         (cutoff, cutoff, cutoff),
     ).rowcount
     referenced = set()
-    for table in ("inbox_items", "room_posts"):
+    for table in ("inbox_items", "room_posts", "direct_messages"):
         for (raw,) in conn.execute(f"SELECT attachments FROM {table} WHERE attachments IS NOT NULL"):
             for entry in json.loads(raw):
                 referenced.add(os.path.normcase(entry["file"] if isinstance(entry, dict) else entry))

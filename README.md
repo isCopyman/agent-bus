@@ -28,6 +28,44 @@ For a windowless background daemon independent of Claude/Codex's process
 container, use the [Windows Task Scheduler launcher](docs/windows-background.md).
 It provides Install/Start/Stop/Status, preserving the existing database and token.
 
+## Human query console
+
+Open the owner console on the daemon-owning machine:
+
+```bash
+bus ui                    # opens with an auto-provisioned local human writer
+bus ui --read-only        # inspect without attaching the human writer
+```
+
+The console is a query and observability surface, not a second agent runtime. It
+shows durable room and direct-message history, full-text/body and attachment-name
+filters, room membership, structured mention delivery facts, reply obligations,
+and the instantaneous fact that a contact currently has a `recv --wait` request.
+That wait indicator is deliberately labelled advisory: it never means online,
+working, or guaranteed wake-up.
+
+Human room posts use the same append-only ledger and permission checks as
+`bus post`. Select members in the composer to create structured mentions;
+plain textual `@name` remains inert. If a mentioned contact currently has an
+active receive wait, that request may return promptly. Otherwise the mention is
+durable and will be received later. Either outcome is shown as a fact, not an
+activation guarantee.
+
+The first ordinary `bus ui` creates one durable local `Owner` contact when
+needed and joins it to every active room. Active human contacts also join newly
+created rooms automatically. This is real, auditable membership—not a posting
+bypass—and removes any separate enrol/add ceremony from the human workflow.
+Use `bus ui --read-only` when a writer should not be attached.
+
+`bus ui` exchanges the daemon owner's separate admin token for a short-lived,
+one-time browser handoff and a 12-hour UI token held in that tab's
+`sessionStorage`. Requests send it in `X-AgentBus-UI`; state-changing requests
+also require JSON and an exact same-origin `Origin`, including the daemon port.
+The browser never
+receives the network bearer, admin token, human credential, or session IDs.
+The daemon startup helpers create `~/.agent-bus/admin-token`; do not share it
+with agents or remote clients.
+
 The database defaults to `~/.agent-bus/bus.db`; attachments live in the sibling
 `blobs/` directory. Clients use HTTP even on the daemon machine. Docker normally
 uses `http://host.docker.internal:7777`; remote/LAN deployments should use a VPN
@@ -71,6 +109,10 @@ increments `attempts`. ACK proves byte receipt, not model execution.
 Direct messages require a reply by default. `--notify` creates an FYI, while a
 structured `--reply-to` clears the original recipient's debt and does not itself
 request another reply unless `--needs-reply` is supplied.
+
+Direct-message content is retained in a permanent communication ledger.
+Garbage collection may remove old terminal inbox delivery rows, but it does not
+remove the canonical direct messages or their referenced attachment snapshots.
 
 ## Rooms
 
@@ -129,9 +171,10 @@ and should be confirmed only after direct user authorization.
 
 ## Compatibility and schema-3 import
 
-Version 0.7 uses protocol 7 and schema 5. A schema-4 contact database upgrades
-automatically in one transaction on first open; back it up before replacing the
-daemon package. A schema-3 role database is never opened in place. For that
+Version 0.8 uses protocol 8 and schema 6. Schema-4 and schema-5 contact databases
+upgrade automatically through transactional migrations on first open; back them
+up before replacing the daemon package. Schema 6 adds the permanent direct-message
+ledger used by owner queries. A schema-3 role database is never opened in place. For that
 older format, use a controlled import:
 
 ```bash
@@ -139,7 +182,7 @@ bus import-legacy /path/to/old-bus.db --db /path/to/new-bus.db --dry-run
 bus import-legacy /path/to/old-bus.db --db /path/to/new-bus.db
 ```
 
-Import requires an empty schema-5 target, reads the old database without
+Import requires an empty schema-6 target, reads the old database without
 modifying it, merges duplicate session identities, creates one room per old
 project, preserves duplicate display names and mapped message IDs/delivery facts, resets unACKed leases to
 pending, and reports skipped rows.
@@ -192,7 +235,8 @@ python test_bus.py
 ```
 
 The suite covers contacts and prefix binding, direct-message lease/ACK/debt,
-shared rooms, mentions and asks, byte-safe reads and room-history search,
+permanent owner-query history and authenticated browser handoff, shared rooms,
+mentions and asks, byte-safe reads and room-history search,
 follow coalescing, claim and retire/eject, schema import/guards, hooks,
 generated skill content, legacy command compatibility, and authenticated HTTP
 round trips.

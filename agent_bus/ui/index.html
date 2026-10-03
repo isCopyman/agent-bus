@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>AgentBus</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+  <div id="auth" class="auth hidden">
+    <div class="auth-card">
+      <div class="brand-mark">AB</div>
+      <h1>需要重新打开</h1>
+      <p>这个页面的授权已失效或已退出。在运行 daemon 的机器上执行：</p>
+      <code>bus ui</code>
+      <p class="muted">默认以你的人类身份打开，可以在群里发言；只想查看时用 <code>bus ui --read-only</code>。</p>
+    </div>
+  </div>
+
+  <main id="app" class="app hidden">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark small">AB</div>
+        <strong>AgentBus</strong>
+      </div>
+      <form id="search-form" class="search" role="search">
+        <span class="search-icon" aria-hidden="true">⌕</span>
+        <input id="search-input" autocomplete="off" placeholder="搜索消息正文或附件文件名">
+        <button id="search-clear" type="button" class="search-clear hidden" aria-label="清空搜索">×</button>
+      </form>
+      <div class="top-actions">
+        <button id="toggle-filters" type="button" class="quiet-button" aria-expanded="false">筛选<span id="filter-count" class="count-pill hidden"></span></button>
+        <button id="refresh" type="button" class="icon-button" title="刷新" aria-label="刷新">↻</button>
+        <div id="mode-badge" class="mode-badge"></div>
+      </div>
+    </header>
+
+    <section id="filterbar" class="filterbar hidden" aria-label="筛选">
+      <select id="kind-filter" aria-label="消息类型">
+        <option value="all">群聊和私聊</option>
+        <option value="room">只看群聊</option>
+        <option value="dm">只看私聊</option>
+      </select>
+      <select id="contact-filter" aria-label="联系人"><option value="">任意联系人</option></select>
+      <select id="room-filter" aria-label="群聊"><option value="">任意群聊</option></select>
+      <label>从 <input id="since-filter" type="datetime-local"></label>
+      <label>到 <input id="until-filter" type="datetime-local"></label>
+      <button id="clear-filters" type="button" class="link-button">清除全部筛选</button>
+    </section>
+
+    <div id="workspace" class="workspace">
+      <aside class="sidebar" aria-label="导航">
+        <button id="nav-all" type="button" class="nav-item nav-all" data-scope="all">
+          <span class="nav-glyph" aria-hidden="true">≡</span><span class="label">全部消息</span>
+        </button>
+        <section>
+          <div class="section-title"><span>群聊</span><span id="room-count"></span></div>
+          <div id="room-list" class="nav-list"></div>
+        </section>
+        <section>
+          <div class="section-title"><span>联系人</span><span id="contact-count"></span></div>
+          <div id="contact-list" class="nav-list contacts"></div>
+        </section>
+      </aside>
+
+      <section class="timeline-panel">
+        <header id="scope-header" class="scope-header">
+          <div class="scope-text">
+            <h2 id="scope-title">全部消息</h2>
+            <p id="scope-sub" class="scope-sub"></p>
+          </div>
+          <div class="scope-actions">
+            <span id="result-summary" class="result-summary"></span>
+            <button id="toggle-side" type="button" class="quiet-button hidden" aria-expanded="false"></button>
+          </div>
+        </header>
+        <div id="error-banner" class="error-banner hidden" role="alert"></div>
+        <div id="timeline" class="timeline" tabindex="-1">
+          <div id="load-row" class="load-row hidden"><button id="load-more" type="button" class="quiet-button">加载更早的消息</button></div>
+          <div id="timeline-items"></div>
+        </div>
+
+        <form id="composer" class="composer hidden" autocomplete="off">
+          <div class="composer-head">
+            <span id="composer-room" class="composer-room"></span>
+            <span id="reply-chip" class="reply-chip hidden"><span id="reply-chip-text"></span><button id="reply-cancel" type="button" aria-label="取消引用">×</button></span>
+          </div>
+          <div id="mention-chips" class="mention-chips hidden"></div>
+          <div class="composer-input">
+            <textarea id="composer-body" rows="2" placeholder="写消息，输入 @ 选择要通知的成员。Ctrl+Enter 发送"></textarea>
+            <div id="mention-menu" class="mention-menu hidden" role="listbox" aria-label="选择成员"></div>
+          </div>
+          <div class="composer-controls">
+            <button id="mention-button" type="button" class="quiet-button small">@ 成员</button>
+            <label class="check" id="ask-label"><input id="ask-toggle" type="checkbox" disabled> 要求对方回复</label>
+            <span id="delivery-hint" class="delivery-hint">不 @ 任何人时，消息只写进群记录，不会通知谁。</span>
+            <button id="send-post" type="submit" class="primary-button">发送</button>
+          </div>
+          <div id="post-result" class="post-result" aria-live="polite"></div>
+        </form>
+      </section>
+
+      <aside id="side-panel" class="side-panel hidden" aria-label="成员与联系人信息"></aside>
+
+      <aside id="drawer" class="drawer hidden" aria-label="消息详情">
+        <div class="drawer-head">
+          <span id="drawer-title" class="drawer-title"></span>
+          <button id="drawer-close" type="button" class="icon-button" aria-label="关闭详情">×</button>
+        </div>
+        <div id="drawer-body" class="drawer-body"></div>
+      </aside>
+    </div>
+
+    <footer class="statusbar">
+      <span id="stats-line"></span>
+      <span class="status-note">只读查询不会标记已读、不会确认收取，也不改变谁欠谁回复。</span>
+      <span id="daemon-status"></span>
+    </footer>
+  </main>
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

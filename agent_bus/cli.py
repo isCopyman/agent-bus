@@ -1,4 +1,4 @@
-"""Command-line parsing and dispatch for agent-bus 0.7."""
+"""Command-line parsing and dispatch for agent-bus 0.8."""
 
 import argparse
 import os
@@ -89,7 +89,7 @@ def build_parser():
   Daily      whoami, contacts, send, recv, owed
   Rooms      rooms, room, post, read
   Identity   name, claim, retire
-  Maintenance inbox, ack, requeue, setup, doctor, serve, client-config,
+  Maintenance inbox, ack, requeue, setup, doctor, ui, serve, client-config,
               eject, gc, import-legacy
 
 Run `bus COMMAND --help` for command-specific options.""")
@@ -219,11 +219,23 @@ Run `bus COMMAND --help` for command-specific options.""")
     hook = sub.add_parser("hook-context", parents=[common])
     hook.add_argument("--event", required=True, choices=["session-start", "stop"])
     sub.add_parser("doctor", parents=[common])
+    ui = sub.add_parser(
+        "ui", parents=[common],
+        description="open the owner communication explorer as the local human contact",
+    )
+    ui.add_argument("--admin-token-file",
+                    help="owner UI token file (default: ~/.agent-bus/admin-token)")
+    ui.add_argument("--no-open", action="store_true",
+                    help="print a one-time URL instead of launching the browser")
+    ui.add_argument("--read-only", action="store_true",
+                    help="inspect communication without the local human writer")
 
     serve = sub.add_parser("serve", parents=[server_common])
     serve.add_argument("--listen", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=7777)
     serve.add_argument("--token-file")
+    serve.add_argument("--admin-token-file",
+                       help="enable owner UI handoff with a separate token file")
     serve.add_argument("--insecure", action="store_true")
     serve.add_argument("--tls-cert")
     serve.add_argument("--tls-key")
@@ -254,11 +266,18 @@ def main():
     args = build_parser().parse_args(raw_argv)
     args.db = getattr(args, "db", None)
     args.session = getattr(args, "session", None) or _runtime_session()
-    use_human = (getattr(args, "human", False)
+    if args.cmd == "ui" and getattr(args, "read_only", False) \
+            and getattr(args, "human", False):
+        parser_error = "ui cannot combine --human with --read-only"
+        raise SystemExit(_emit({"ok": False, "error": "conflicting-ui-mode",
+                                "detail": parser_error}))
+    ui_human_default = args.cmd == "ui" and not getattr(args, "read_only", False)
+    use_human = (ui_human_default or getattr(args, "human", False)
                  or os.environ.get("BUS_HUMAN", "").casefold() in ("1", "true", "yes"))
     forwarded_human = os.environ.get("BUS_REMOTE_EXECUTION") == "1" and args.session
     if use_human and not forwarded_human:
-        args.session = _human_credential(create=args.cmd == "whoami")
+        args.session = _human_credential(create=args.cmd in ("whoami", "ui"))
+    args.ui_write_requested = args.cmd == "ui" and use_human
     args.project = getattr(args, "project", None)
     args.ca = getattr(args, "ca", None)
     args.client_harness = getattr(args, "client_harness", None) or _harness_name()
@@ -306,6 +325,8 @@ def main():
             if exc.hint:
                 out["hint"] = exc.hint
             raise SystemExit(_emit(out))
+    if args.cmd == "ui":
+        raise SystemExit(transport.cmd_ui(args))
     if args.url and args.cmd in transport.REMOTE_COMMANDS:
         raise SystemExit(transport.remote_command(args, raw_argv))
 

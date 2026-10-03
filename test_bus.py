@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Regression tests for agent-bus 0.7. Stdlib only: python test_bus.py"""
+"""Regression tests for agent-bus 0.8. Stdlib only: python test_bus.py"""
 
 import json
 import os
@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import urllib.error
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -335,9 +336,21 @@ def test_delivery_and_debts(tmp):
     check("repeating ACK for the same delivery attempt is idempotent",
           repeated["ok"] and repeated["already_acked"])
     check("ACKed request becomes debt", len(run(db, "owed", "--session", "bbbbbb")["owed"]) == 1)
-    run(db, "send", "--to", "u1", "--session", "bbbbbb", "--reply-to",
-        sent["sent"][0]["msgid"], "--body", "result")
+    replied = run(db, "send", "--to", "u1", "--session", "bbbbbb", "--reply-to",
+                  sent["sent"][0]["msgid"], "--body", "result")
     check("direct reply clears route-specific debt", run(db, "owed", "--session", "bbbbbb")["owed"] == [])
+    reply_delivery = run(db, "recv", "--session", "aaaaaa")["msg"]
+    ack(db, "aaaaaa", reply_delivery)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE inbox_items SET acked_at=? WHERE id=?",
+                 (time.time() - 2 * 86400, replied["sent"][0]["msgid"]))
+    conn.execute("UPDATE inbox_items SET acked_at=? WHERE id=?",
+                 (time.time(), sent["sent"][0]["msgid"]))
+    conn.commit()
+    conn.close()
+    run(db, "gc", "--days", "1")
+    check("GC cannot revive a reply settled in the durable DM ledger",
+          run(db, "owed", "--session", "bbbbbb")["owed"] == [])
 
 
 def drain_and_ack(db, session):
@@ -592,14 +605,91 @@ def test_room_history_search(tmp):
          "--session", "bbbbbb"], env=env, capture_output=True, text=True)
     check("search mode is parser-exclusive with unread, before, and around",
           conflict.returncode == 2 and "not allowed with argument" in conflict.stderr)
-
     phrase = run(db, "read", "--search", '"needle_pct% phrase"', "--session", "bbbbbb")
-    check("quoted search phrase is matched literally",
-          len(phrase["hits"]) >= 1)
+    check("quoted search phrase is matched literally", len(phrase["hits"]) >= 1)
     unbalanced = run(db, "read", "--search", '"unclosed', "--session", "bbbbbb", expect=2)
     check("unbalanced quote in search is rejected",
           unbalanced["error"] == "bad-search-syntax")
 
+
+def test_owner_query_model(tmp):
+    from agent_bus.db import connect
+    from agent_bus.query import query_bootstrap, query_context, query_messages
+
+    db = fresh(tmp, "owner-query")
+    enroll(db, "aaaaaa-query-alice", "alice")
+    enroll(db, "bbbbbb-query-bob", "bob")
+    run(db, "room", "create", "research", "--session", "aaaaaa", "--members", "u2")
+    drain_and_ack(db, "bbbbbb")
+    room_post = run(db, "post", "--room", "research", "--session", "aaaaaa",
+                    "--body", "room architecture evidence", "--mention", "u2", "--ask")
+    run(db, "post", "--room", "research", "--session", "aaaaaa",
+        "--body", "author clarification", "--reply-to", str(room_post["post"]))
+    request = run(db, "send", "--to", "u2", "--session", "aaaaaa",
+                  "--body", "private architecture request")
+    delivered = run(db, "recv", "--session", "bbbbbb", "--all")["messages"]
+    for message in delivered:
+        ack(db, "bbbbbb", message)
+    reply = run(db, "send", "--to", "u1", "--session", "bbbbbb",
+                "--reply-to", request["sent"][0]["msgid"], "--body", "private answer")
+    alice_delivery = run(db, "recv", "--session", "aaaaaa", "--all")["messages"]
+    for message in alice_delivery:
+        ack(db, "aaaaaa", message)
+
+    conn = connect(db)
+    try:
+        before = conn.execute(
+            "SELECT last_read_post_id FROM room_members WHERE room_id=1 AND contact_id=2"
+        ).fetchone()[0]
+        pending_before = conn.execute("SELECT COUNT(*) FROM inbox_items").fetchone()[0]
+        bootstrap = query_bootstrap(conn, {"2": {"wait_active": True}})
+        dm_hits = query_messages(conn, {"q": "architecture", "kind": "dm"})
+        room_hits = query_messages(conn, {"q": "architecture", "room": "r1"})
+        contact_hits = query_messages(conn, {"contact": "u2", "limit": "1"})
+        dm_context = query_context(conn, {"kind": "dm", "id": str(reply["sent"][0]["dm_id"])})
+        room_context = query_context(conn, {"kind": "room", "id": str(room_post["post"])})
+        after = conn.execute(
+            "SELECT last_read_post_id FROM room_members WHERE room_id=1 AND contact_id=2"
+        ).fetchone()[0]
+        pending_after = conn.execute("SELECT COUNT(*) FROM inbox_items").fetchone()[0]
+    finally:
+        conn.close()
+    check("owner bootstrap exposes factual contacts, rooms, and advisory waits",
+          bootstrap["stats"]["contacts"] == 2 and bootstrap["stats"]["rooms"] == 1
+          and bootstrap["stats"]["direct_messages"] == 2
+          and bootstrap["contacts"][1]["wait_active"]
+          and bootstrap["rooms"][0]["members"][1]["unread_posts"] == 2
+          and bootstrap["rooms"][0]["members"][1]["pending_mentions"] == 0
+          and bootstrap["rooms"][0]["members"][1]["owed_replies"] == 1)
+    check("owner query unifies durable DM and room history with filters",
+          [item["body"] for item in dm_hits["messages"]] == ["private architecture request"]
+          and [item["body"] for item in room_hits["messages"]] == ["room architecture evidence"]
+          and room_hits["messages"][0]["mentions"] == [{
+              "contact": "u2", "needs_reply": True, "replied": False,
+              "delivery": "acked", "attempts": 1,
+          }]
+          and room_hits["messages"][0]["reply_count"] == 0
+          and room_hits["messages"][0]["discussion_reply_count"] == 1
+          and contact_hits.get("next") is not None)
+    check("owner context expands DM pairs and room ledgers without side effects",
+          [item["body"] for item in dm_context["messages"]]
+          == ["private architecture request", "private answer"]
+          and room_context["messages"][0]["body"] == "room architecture evidence"
+          and before == after == 0 and pending_before == pending_after)
+    collected = run(db, "gc", "--days", "0")
+    conn = connect(db)
+    try:
+        durable = conn.execute("SELECT body FROM direct_messages ORDER BY id").fetchall()
+        durable_query = query_messages(conn, {"q": "private architecture request",
+                                              "kind": "dm"})["messages"][0]
+    finally:
+        conn.close()
+    check("GC removes delivery rows but preserves the durable direct-message ledger",
+          collected["removed"]["messages"] >= 2
+          and [row["body"] for row in durable]
+          == ["private architecture request", "private answer"]
+          and durable_query["needs_reply"] and durable_query["replied"]
+          and durable_query["delivery"] is None)
 
 def test_claim_retire_and_eject(tmp):
     db = fresh(tmp, "lifecycle")
@@ -702,6 +792,13 @@ def create_schema4_db(path):
             joined_at REAL NOT NULL,left_at REAL,PRIMARY KEY(room_id,contact_id));
         CREATE UNIQUE INDEX active_room_alias ON room_members(room_id,alias_key)
             WHERE alias_key IS NOT NULL AND left_at IS NULL;
+        CREATE TABLE inbox_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,to_contact INTEGER NOT NULL,
+            kind TEXT NOT NULL,from_contact INTEGER,body TEXT NOT NULL,attachments TEXT,
+            needs_reply INTEGER NOT NULL DEFAULT 0,in_reply_to INTEGER,room_id INTEGER,
+            post_id INTEGER,first_post_id INTEGER,last_post_id INTEGER,post_count INTEGER,
+            created REAL NOT NULL,claimed_at REAL,lease_until REAL,acked_at REAL,
+            attempts INTEGER NOT NULL DEFAULT 0,abandoned_at REAL);
         PRAGMA user_version=4;
     """)
     t = time.time()
@@ -715,11 +812,19 @@ def create_schema4_db(path):
                  "VALUES(1,1,'worker','worker',?)", (t,))
     conn.execute("INSERT INTO room_members(room_id,contact_id,alias,alias_key,joined_at) "
                  "VALUES(2,2,'worker','worker',?)", (t,))
+    conn.execute(
+        "INSERT INTO inbox_items(id,to_contact,kind,from_contact,body,needs_reply,created) "
+        "VALUES(7,2,'dm',1,'schema four message',1,?)", (t,)
+    )
+    conn.execute(
+        "INSERT INTO inbox_items(id,to_contact,kind,from_contact,body,needs_reply,in_reply_to,created) "
+        "VALUES(8,1,'dm',2,'orphaned historical reply',0,99,?)", (t + 1,)
+    )
     conn.commit()
     conn.close()
 
 
-def test_schema5_in_place_migration(tmp):
+def test_schema6_in_place_migration(tmp):
     from agent_bus.db import connect
 
     path = fresh(tmp, "schema4-live")
@@ -732,16 +837,25 @@ def test_schema5_in_place_migration(tmp):
         index_sql = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='index' AND name='active_room_name'"
         ).fetchone()[0]
+        dm = conn.execute(
+            "SELECT id,from_contact,to_contact,body,needs_reply FROM direct_messages WHERE id=7"
+        ).fetchone()
+        dm_link = conn.execute("SELECT dm_id FROM inbox_items WHERE id=7").fetchone()[0]
+        orphan_reply = conn.execute(
+            "SELECT in_reply_to FROM direct_messages WHERE id=8"
+        ).fetchone()[0]
         conn.execute(
             "INSERT INTO rooms(name,name_key,created_by,created) VALUES('demo','demo',1,?)",
             (time.time(),),
         )
         conn.commit()
-        check("schema 4 upgrades atomically to schema 5 with duplicate original role names",
-              version == 5 and [row["display_name"] for row in contacts] == ["worker", "worker"]
+        check("schema 4 upgrades through schema 6 with duplicate original role names",
+              version == 6 and [row["display_name"] for row in contacts] == ["worker", "worker"]
               and all(row["name_source"] == "manual" for row in contacts))
-        check("schema 5 room-name uniqueness is partial over unarchived rooms",
-              "WHERE archived_at IS NULL" in index_sql)
+        check("schema 6 keeps partial room names and backfills the durable DM ledger",
+              "WHERE archived_at IS NULL" in index_sql and dm["body"] == "schema four message"
+              and dm["from_contact"] == 1 and dm["to_contact"] == 2 and dm_link == 7
+              and dm["needs_reply"] == 1 and orphan_reply is None)
     finally:
         conn.close()
 
@@ -849,6 +963,166 @@ def free_port():
         return sock.getsockname()[1]
 
 
+def test_owner_ui_http(tmp):
+    db = fresh(tmp, "owner-ui")
+    enroll(db, "aaaaaa-ui-alice", "alice")
+    enroll(db, "bbbbbb-ui-bob", "bob")
+    run(db, "room", "create", "console", "--session", "aaaaaa",
+        "--members", "u2")
+
+    token_file = os.path.join(tmp, "ui-token")
+    admin_file = os.path.join(tmp, "ui-admin-token")
+    with open(token_file, "w", encoding="utf-8") as stream:
+        stream.write("ui-network-token-0123456789abcdef")
+    with open(admin_file, "w", encoding="utf-8") as stream:
+        stream.write("ui-owner-token-0123456789abcdef")
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    env = clean_env()
+    human_credential_file = os.path.join(tmp, "ui-human-credential")
+    env["BUS_HUMAN_CREDENTIAL"] = human_credential_file
+    server = subprocess.Popen(
+        [sys.executable, BUS, "serve", "--listen", "127.0.0.1", "--port", str(port),
+         "--token-file", token_file, "--admin-token-file", admin_file, "--db", db],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        for _ in range(100):
+            if server.poll() is not None:
+                raise AssertionError(server.stderr.read())
+            try:
+                request = urllib.request.Request(
+                    url + "/v1/health",
+                    headers={"Authorization": "Bearer ui-network-token-0123456789abcdef"},
+                )
+                with urllib.request.urlopen(request, timeout=0.1) as response:
+                    if json.loads(response.read())["ok"]:
+                        break
+            except Exception:
+                time.sleep(0.03)
+
+        with urllib.request.urlopen(url + "/ui/", timeout=2) as response:
+            html = response.read().decode("utf-8")
+            csp = response.headers.get("Content-Security-Policy")
+        check("owner UI shell is same-origin static content with a restrictive CSP",
+              'id="app"' in html and "frame-ancestors 'none'" in csp)
+
+        ui_cli = subprocess.run(
+            [sys.executable, BUS, "ui", "--url", url,
+             "--admin-token-file", admin_file, "--no-open"],
+            env=env, capture_output=True, text=True, encoding="utf-8", timeout=5,
+        )
+        ui_cli_result = json.loads(ui_cli.stdout)
+        check("owner UI CLI keeps the one-time handoff out of HTTP query strings",
+              ui_cli.returncode == 0 and not ui_cli_result["opened"]
+              and "/ui/#code=" in ui_cli_result["ui"]
+              and ui_cli_result["mode"] == "human-writer")
+
+        def ui_request(path, body=None, admin=False, token=None, expect=200,
+                       origin=None, content_type="application/json", cookie=None,
+                       host=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Content-Type": content_type} if data is not None else {}
+            if admin:
+                headers["Authorization"] = "Bearer ui-owner-token-0123456789abcdef"
+            if token:
+                headers["X-AgentBus-UI"] = token
+            if origin is not None:
+                headers["Origin"] = origin
+            if cookie:
+                headers["Cookie"] = cookie
+            if host:
+                headers["Host"] = host
+            request = urllib.request.Request(
+                url + path, data=data, headers=headers,
+                method="POST" if data is not None else "GET",
+            )
+            try:
+                response = urllib.request.urlopen(request, timeout=3)
+                status = response.status
+                value = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                value = json.loads(exc.read().decode("utf-8"))
+            assert status == expect, (path, status, value)
+            return value
+
+        with open(human_credential_file, encoding="utf-8") as stream:
+            human_credential = stream.read().strip()
+        handoff = ui_request(
+            "/v1/ui/handoff",
+            {"client_protocol": 8, "writer_credential": human_credential},
+            admin=True,
+        )
+        session = ui_request("/v1/ui/session", {"code": handoff["code"]}, origin=url)
+        writer_token = session["ui_token"]
+        bootstrap = ui_request("/v1/ui/bootstrap", token=writer_token)
+        posted = ui_request(
+            "/v1/ui/post",
+            {"room": "r1", "body": "human query follow-up", "mentions": ["u2"],
+             "ask": True}, token=writer_token, origin=url,
+        )
+        query = ui_request("/v1/ui/messages?q=human%20query&kind=room", token=writer_token)
+        context = ui_request(f"/v1/ui/context?kind=room&id={posted['post']}",
+                             token=writer_token)
+        run(db, "room", "create", "future-room", "--session", "aaaaaa")
+        conn = sqlite3.connect(db)
+        future_human_member = conn.execute(
+            "SELECT 1 FROM room_members WHERE room_id=2 AND contact_id=3 AND left_at IS NULL"
+        ).fetchone()
+        conn.close()
+        check("owner UI provisions one human writer and keeps it in every active room",
+              handoff["mode"] == "human-writer" and bootstrap["can_post"]
+              and bootstrap["writer"] == {"contact": "u3", "name": "Owner"}
+              and any(member["contact"] == "u3"
+                      for member in bootstrap["rooms"][0]["members"])
+              and future_human_member is not None
+              and "credential" not in json.dumps(bootstrap))
+        check("owner UI can post a structured room mention and query it without consuming delivery",
+              posted["mentions"] == ["u2"] and posted["ask"]
+              and posted["mention_delivery"][0]["effect"] == "persisted-for-later-recv"
+              and query["messages"][0]["body"] == "human query follow-up"
+              and query["messages"][0]["mentions"][0]["delivery"] == "pending"
+              and query["messages"][0]["mentions"][0]["needs_reply"]
+              and context["messages"][-1]["id"] == posted["post"]
+              and run(db, "inbox", "--session", "bbbbbb")["pending"][-1]["post_id"]
+              == posted["post"])
+
+        readonly_handoff = ui_request(
+            "/v1/ui/handoff", {"client_protocol": 8}, admin=True,
+        )
+        readonly_session = ui_request(
+            "/v1/ui/session", {"code": readonly_handoff["code"]}, origin=url)
+        readonly_token = readonly_session["ui_token"]
+        refused = ui_request(
+            "/v1/ui/post", {"room": "r1", "body": "must fail"},
+            token=readonly_token, origin=url, expect=403,
+        )
+        check("read-only owner UI sessions cannot impersonate a room member",
+              refused["error"] == "ui-read-only")
+        cookie_only = ui_request(
+            "/v1/ui/bootstrap", cookie=f"agent_bus_ui={writer_token}", expect=401)
+        bad_type = ui_request(
+            "/v1/ui/post", {"room": "r1", "body": "wrong content type"},
+            token=writer_token, origin=url, content_type="text/plain", expect=415)
+        bad_origin = ui_request(
+            "/v1/ui/post", {"room": "r1", "body": "wrong origin"},
+            token=writer_token, origin="http://127.0.0.1:3000", expect=403)
+        bad_host = ui_request(
+            "/v1/ui/bootstrap", token=writer_token, host="attacker.invalid", expect=421)
+        check("owner UI rejects cookie-only, non-JSON, and cross-port requests",
+              cookie_only["error"] == "ui-session-required"
+              and bad_type["error"] == "ui-json-required"
+              and bad_origin["error"] == "ui-origin-forbidden"
+              and bad_host["error"] == "ui-host-forbidden")
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
 def test_remote_roundtrip(tmp):
     db = fresh(tmp, "remote")
     token_file = os.path.join(tmp, "token")
@@ -867,7 +1141,7 @@ def test_remote_roundtrip(tmp):
                 raise AssertionError(server.stderr.read())
             try:
                 with urllib.request.urlopen(url + "/v1/health", timeout=0.1) as response:
-                    if json.loads(response.read())["protocol"] == 7:
+                    if json.loads(response.read())["protocol"] == 8:
                         break
             except Exception:
                 time.sleep(0.03)
@@ -950,11 +1224,13 @@ def main():
             test_rooms_mentions_reads_and_follow,
             test_room_resolution_and_follow_edges,
             test_room_history_search,
+            test_owner_query_model,
             test_claim_retire_and_eject,
             test_claim_fences_inflight_wait,
-            test_schema5_in_place_migration,
+            test_schema6_in_place_migration,
             test_legacy_import_and_schema_guards,
             test_hooks_setup_and_gc,
+            test_owner_ui_http,
             test_remote_roundtrip,
         ):
             test(tmp)

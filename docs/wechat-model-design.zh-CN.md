@@ -61,7 +61,11 @@ HTTP envelope 中携带 `harness` 和当前工作目录 basename，守护进程�
 
 ### 3.2 人类联系人
 
-`bus whoami --human --name 我` 生成 kind=human 的联系人，凭证是 `~/.agent-bus/human-credential`（权限仅本人可读，不打印）。人的后续命令显式带 `--human`（或设置 `BUS_HUMAN=1`）后读取此文件，不用传 `--session`；普通命令缺少 session 时绝不隐式回退成人类身份。
+`bus ui` 首次打开时自动生成一个 `kind=human` 的本机 `Owner` 联系人，凭证是
+`~/.agent-bus/human-credential`（权限仅本人可读，不打印），并把它作为真实成员加入
+所有活跃群；以后新建的群也自动包含活跃的人类联系人。人类无需先执行注册或入群命令。
+`bus ui --read-only` 可显式禁用写身份。CLI 仍可用 `--human` 读取该凭证，但普通 agent
+命令缺少 session 时绝不隐式回退成人类身份。
 
 ### 3.3 认领（会话 ID 换了）
 
@@ -353,9 +357,9 @@ alias 优先；没有上下文时必须按 3.5 节汇总所有确定性来源，
 ## 10. 网络与远程
 
 - 守护进程仍是唯一的 SQLite 所有者；远程/Docker 客户端走 HTTP，命令转发机制不变，只更新需要身份的命令清单。
-- 当前版本为 0.7.0、协议 7、schema 5；客户端和守护进程必须同时升级（现有
+- 当前实现版本为 0.8.0、协议 8、schema 6；客户端和守护进程必须同时升级（现有
   `protocol-mismatch` 检查兜底）。schema 4 联系人库由 daemon 首次打开时在一个
-  `BEGIN IMMEDIATE` 事务内原地升级；迁移去掉显示名唯一索引、把可证明由旧导入器生成的
+  `BEGIN IMMEDIATE` 事务链中原地升级；迁移去掉显示名唯一索引、把可证明由旧导入器生成的
   `role@project[-N]` 还原成 room alias，并重建群名的部分唯一索引。
 - daemon 直接打开旧库 `user_version=3` 时仍返回 `legacy-db-unsupported`，不自动删除或
   半迁移；错误提示使用一次性 `bus import-legacy <旧 bus.db>`。高于当前版本的 future
@@ -364,7 +368,7 @@ alias 优先；没有上下文时必须按 3.5 节汇总所有确定性来源，
 
 ### 10.1 一次性旧库导入
 
-`bus import-legacy <旧 bus.db> [--dry-run]` 只能对空的 schema-5 新库执行一次；正式导入
+`bus import-legacy <旧 bus.db> [--dry-run]` 只能对空的 schema-6 新库执行一次；正式导入
 在单个事务中完成，绝不修改旧库：
 
 1. `identities_v1` 映射为 contacts + bindings。同一 session 在多个项目占座时合成一个

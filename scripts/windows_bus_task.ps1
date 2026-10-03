@@ -51,6 +51,17 @@ function Get-BusStatus {
     }
 }
 
+function New-OwnerTokenIfMissing {
+    $path=Join-Path $DataDir 'admin-token'
+    if (Test-Path -LiteralPath $path -PathType Leaf) {return}
+    $bytes=New-Object byte[] 32
+    $rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try {$rng.GetBytes($bytes)} finally {$rng.Dispose()}
+    $token=[BitConverter]::ToString($bytes).Replace('-','').ToLowerInvariant()
+    $utf8NoBom=New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($path,$token,$utf8NoBom)
+}
+
 switch ($Action) {
     'Install' {
         $existing = Get-OwnedTask
@@ -58,6 +69,7 @@ switch ($Action) {
         foreach ($name in @('bus.db','token')) {
             if (!(Test-Path -LiteralPath (Join-Path $DataDir $name) -PathType Leaf)) {throw "Existing $name is required; no new database/token will be created."}
         }
+        New-OwnerTokenIfMissing
         if (!$Pythonw) {$Pythonw=(Get-Command pythonw.exe -ErrorAction Stop).Source}
         $Pythonw=(Resolve-Path -LiteralPath $Pythonw).Path
         if ([IO.Path]::GetFileName($Pythonw) -ine 'pythonw.exe') {throw 'Use pythonw.exe from the environment where agent-bus is installed.'}

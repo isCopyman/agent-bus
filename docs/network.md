@@ -18,12 +18,15 @@ Do not bind-mount the live `bus.db` into Linux and do not put it on a network
 filesystem. SQLite locking and WAL are local-filesystem coordination mechanisms;
 the daemon is the boundary that makes Windows/Linux/remote concurrency safe.
 
-There are two independent credentials:
+There are three independent credential layers:
 
 - The bearer token authorizes a runtime to reach this bus deployment.
 - `--session` authorizes an agent session to act as one stable contact. Enrol
   with the full current session id; later operations accept a unique prefix of
   at least six characters.
+- The owner UI admin token is local control-plane material used only to mint a
+  one-time browser handoff. It is not an agent credential and must not be copied
+  to clients.
 
 Possession of the bearer token does not bypass contact/session checks.
 
@@ -35,8 +38,9 @@ From this repository in PowerShell:
 powershell -ExecutionPolicy Bypass -File .\scripts\start_bus_server.ps1
 ```
 
-The script creates `%USERPROFILE%\.agent-bus\token` on first use without
-printing the secret, then starts a foreground listener on `0.0.0.0:7777`.
+The script creates `%USERPROFILE%\.agent-bus\token` and `admin-token` on first
+use without printing either secret, then starts a foreground listener on
+`0.0.0.0:7777`.
 The default database remains `%USERPROFILE%\.agent-bus\bus.db`.
 
 On Linux, create an owner-only token file out of band and run the same daemon:
@@ -44,11 +48,20 @@ On Linux, create an owner-only token file out of band and run the same daemon:
 ```bash
 bus serve --listen 0.0.0.0 --port 7777 \
   --token-file /etc/agent-bus/token \
+  --admin-token-file /etc/agent-bus/admin-token \
   --db /var/lib/agent-bus/bus.db
 ```
 
 Use a service manager for a permanent deployment. The database and blob
 directory remain local to that one host; only the HTTP(S) endpoint is shared.
+Omit `--admin-token-file` to disable owner UI handoff on deployments that do not
+need it. Static UI assets reveal no data without an authenticated browser session.
+The one-time handoff travels only in the URL fragment. The exchanged UI token
+stays in per-tab `sessionStorage` and is sent through `X-AgentBus-UI`, not a
+cookie. UI requests accept only the daemon's exact loopback host and port;
+state-changing requests additionally require an exact same-origin `Origin` and
+`application/json`. This keeps unrelated localhost ports outside the UI trust
+boundary.
 
 Windows-local clients need no URL override: they default to
 `http://127.0.0.1:7777` and discover the same default token file. A LAN client

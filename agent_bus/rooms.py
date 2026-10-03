@@ -122,6 +122,17 @@ def cmd_room(conn, args):
         try:
             room = ensure_room(conn, args.room, actor["contact_id"])
             join_room(conn, room, actor["contact_id"])
+            # The owner UI human is a real, auditable room member. Keep active
+            # local humans in every new room so ordinary UI posting needs no
+            # separate enrol/add ceremony or membership bypass.
+            humans = conn.execute(
+                "SELECT DISTINCT c.id FROM contacts c "
+                "JOIN contact_bindings b ON b.contact_id=c.id "
+                "WHERE c.kind='human' AND c.retired_at IS NULL "
+                "AND b.released_at IS NULL ORDER BY c.id"
+            ).fetchall()
+            for human in humans:
+                join_room(conn, room, human["id"])
             for token in filter(None, (args.members or "").split(",")):
                 contact, target_error = resolve_contact(conn, token.strip())
                 if target_error:

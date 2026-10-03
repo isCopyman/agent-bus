@@ -1,7 +1,7 @@
 # Agent-bus lifecycle design (contact + DM + room model)
 
-Status: final consensus for the contact/room redesign, extended through the 0.7
-room-history search model. This document supersedes the former
+Status: final consensus for the contact/room redesign, extended through the 0.8
+owner-query and permanent direct-message ledger. This document supersedes the former
 `(project, role)` seat lifecycle.
 
 ## 1. Boundary
@@ -252,19 +252,23 @@ concerns and never become durable presence facts.
 
 ## 9. Retention and schema boundary
 
-Room posts and their attachment snapshots are permanent, including in archived
-rooms. GC may prune old terminal inbox items and truly orphaned blobs, but it
-must scan references from both `room_posts` and `inbox_items`; it never prunes
-pending items, debts, contacts, bindings, or room history.
+Room posts and canonical direct messages, together with their attachment
+snapshots, are permanent. GC may prune old terminal inbox delivery items and
+truly orphaned blobs, but it must scan references from `room_posts`,
+`direct_messages`, and `inbox_items`; it never prunes pending items, debts,
+contacts, bindings, or communication history. A DM reply obligation is settled
+from the permanent `direct_messages.in_reply_to` relation, so collecting its
+old delivery row cannot revive an already answered debt.
 
-Version 0.7 uses schema 5 and protocol 7. Opening a schema-3 role database as
+Version 0.8 uses schema 6 and protocol 8. Opening a schema-3 role database as
 the active daemon database fails without mutation, as does opening a future
-schema. An existing schema-4 contact database upgrades in place in one
-`BEGIN IMMEDIATE` transaction: display-name uniqueness is removed, provably
+schema. An existing schema-4 contact database upgrades in place through
+transactional schema-5 and schema-6 migrations: display-name uniqueness is removed, provably
 generated `role@project[-N]` names are restored from room aliases, and the room
-table is rebuilt with an unarchived-only unique name index. The separate
+table is rebuilt with an unarchived-only unique name index; schema 6 then
+backfills a permanent direct-message ledger from existing DM inbox rows. The separate
 `import-legacy` command reads a backed-up schema-3 database and populates an
-empty schema-5 database in one transaction. It preserves
+empty schema-6 database in one transaction. It preserves
 mapped identity/session bindings, creates one room per old project, preserves
 mapped message IDs and delivery facts, resets unACKed leases to pending, and
 advances SQLite sequences. Unmapped rows are skipped and reported. Client and

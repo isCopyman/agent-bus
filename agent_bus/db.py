@@ -5,7 +5,7 @@ import sqlite3
 import re
 import unicodedata
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class SchemaError(RuntimeError):
@@ -45,6 +45,9 @@ def _init_schema(conn):
         return
     if ver == 4:
         _migrate_v4_to_v5(conn)
+        ver = 5
+    if ver == 5:
+        _migrate_v5_to_v6(conn)
         return
     legacy_tables = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
@@ -53,7 +56,7 @@ def _init_schema(conn):
     if ver in (1, 2, 3) or legacy_tables:
         raise SchemaError(
             "legacy-db-unsupported",
-            f"role-mailbox schema {ver or 'legacy'} cannot be opened as a 0.7 database",
+            f"role-mailbox schema {ver or 'legacy'} cannot be opened as a 0.8 database",
             "back it up, create an empty database, then run `bus import-legacy <old-bus.db>`",
         )
     conn.executescript(
@@ -141,6 +144,18 @@ def _init_schema(conn):
             needs_reply INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (post_id, contact_id)
         );
+        CREATE TABLE direct_messages (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_contact  INTEGER REFERENCES contacts(id),
+            to_contact    INTEGER NOT NULL REFERENCES contacts(id),
+            body          TEXT NOT NULL,
+            attachments   TEXT,
+            needs_reply   INTEGER NOT NULL DEFAULT 0,
+            in_reply_to   INTEGER REFERENCES direct_messages(id),
+            created       REAL NOT NULL
+        );
+        CREATE INDEX direct_message_pair
+            ON direct_messages(from_contact,to_contact,id);
         CREATE TABLE inbox_items (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             to_contact    INTEGER NOT NULL REFERENCES contacts(id),
@@ -150,6 +165,7 @@ def _init_schema(conn):
             attachments   TEXT,
             needs_reply   INTEGER NOT NULL DEFAULT 0,
             in_reply_to   INTEGER,
+            dm_id         INTEGER REFERENCES direct_messages(id),
             room_id       INTEGER REFERENCES rooms(id),
             post_id       INTEGER REFERENCES room_posts(id),
             first_post_id INTEGER,
@@ -165,6 +181,7 @@ def _init_schema(conn):
         CREATE INDEX inbox_ready ON inbox_items(
             to_contact, acked_at, abandoned_at, lease_until, id
         );
+        CREATE UNIQUE INDEX inbox_dm ON inbox_items(dm_id) WHERE dm_id IS NOT NULL;
         CREATE TABLE legacy_imports (
             id          INTEGER PRIMARY KEY CHECK (id=1),
             source_path TEXT NOT NULL,
@@ -273,6 +290,60 @@ def _migrate_v4_to_v5(conn):
         if broken:
             raise sqlite3.IntegrityError(f"foreign key check failed during schema 5 migration: {broken}")
         conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _migrate_v5_to_v6(conn):
+    """Split durable direct-message history from disposable inbox delivery state."""
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "CREATE TABLE direct_messages ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "from_contact INTEGER REFERENCES contacts(id),"
+            "to_contact INTEGER NOT NULL REFERENCES contacts(id),"
+            "body TEXT NOT NULL,attachments TEXT,needs_reply INTEGER NOT NULL DEFAULT 0,"
+            "in_reply_to INTEGER REFERENCES direct_messages(id),"
+            "created REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE INDEX direct_message_pair "
+            "ON direct_messages(from_contact,to_contact,id)"
+        )
+        conn.execute(
+            "INSERT INTO direct_messages(id,from_contact,to_contact,body,attachments,"
+            "needs_reply,in_reply_to,created) "
+            "SELECT i.id,i.from_contact,i.to_contact,i.body,i.attachments,i.needs_reply,"
+            "CASE WHEN EXISTS(SELECT 1 FROM inbox_items parent "
+            "WHERE parent.kind='dm' AND parent.id=i.in_reply_to) "
+            "THEN i.in_reply_to ELSE NULL END,i.created "
+            "FROM inbox_items i WHERE i.kind='dm' ORDER BY i.id"
+        )
+        conn.execute(
+            "ALTER TABLE inbox_items ADD COLUMN dm_id INTEGER REFERENCES direct_messages(id)"
+        )
+        conn.execute("UPDATE inbox_items SET dm_id=id WHERE kind='dm'")
+        conn.execute(
+            "CREATE UNIQUE INDEX inbox_dm ON inbox_items(dm_id) WHERE dm_id IS NOT NULL"
+        )
+        max_id = conn.execute("SELECT COALESCE(MAX(id),0) FROM direct_messages").fetchone()[0]
+        conn.execute("DELETE FROM sqlite_sequence WHERE name='direct_messages'")
+        conn.execute(
+            "INSERT INTO sqlite_sequence(name,seq) VALUES('direct_messages',?)", (max_id,)
+        )
+        broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if broken:
+            raise sqlite3.IntegrityError(
+                f"foreign key check failed during schema 6 migration: {broken}"
+            )
+        conn.execute("PRAGMA user_version = 6")
         conn.commit()
     except Exception:
         if conn.in_transaction:

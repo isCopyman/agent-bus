@@ -1,6 +1,6 @@
 [project]
 name = "agent-bus"
-version = "0.7.0"
+version = "0.8.0"
 description = "durable contact, direct-message, and room bus for agent collaboration"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -12,6 +12,9 @@ bus = "agent_bus.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_bus*"]
+
+[tool.setuptools.package-data]
+agent_bus = ["ui/*.html", "ui/*.css", "ui/*.js"]
 
 [build-system]
 requires = ["setuptools>=61"]
