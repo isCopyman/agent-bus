@@ -12,6 +12,9 @@ const state = {
   menu: { open: false, items: [], index: 0, start: 0 },
   sideOpen: false,
   composerRoom: "",
+  drafts: {},
+  draftRev: 0,
+  posting: null,
 };
 let uiToken = sessionStorage.getItem("agent_bus_ui_token") || "";
 let queryGen = 0;
@@ -19,6 +22,7 @@ let queryController = null;
 let resetInFlight = false;
 let loadingMore = false;
 let selectGen = 0;
+let draftSeq = 0;
 
 const HARNESS = {
   claude: "Claude", codex: "Codex", grok: "Grok", gemini: "Gemini",
@@ -872,8 +876,14 @@ function composerAllowed(room) {
 function startReply(item) {
   if (item.room !== $("#room-filter").value) chooseRoom(item.room);
   state.replyTo = item;
+  touchDraft();
   renderComposer();
   $("#composer-body").focus();
+}
+
+function touchDraft() {
+  draftSeq += 1;
+  state.draftRev = draftSeq;
 }
 
 function resetComposerDraft() {
@@ -881,7 +891,33 @@ function resetComposerDraft() {
   state.replyTo = null;
   $("#composer-body").value = "";
   $("#ask-toggle").checked = false;
+  touchDraft();
   closeMentionMenu();
+}
+
+function saveDraft(roomId) {
+  const body = $("#composer-body").value;
+  if (!body && !state.mentions.length && !state.replyTo) {
+    delete state.drafts[roomId];
+    return;
+  }
+  state.drafts[roomId] = { body, mentions: [...state.mentions], replyTo: state.replyTo, ask: $("#ask-toggle").checked, rev: state.draftRev };
+}
+
+function loadDraft(roomId) {
+  const draft = state.drafts[roomId];
+  delete state.drafts[roomId];
+  if (!draft) { resetComposerDraft(); return; }
+  state.mentions = [...draft.mentions];
+  state.replyTo = draft.replyTo;
+  $("#composer-body").value = draft.body;
+  $("#ask-toggle").checked = draft.ask;
+  state.draftRev = draft.rev;
+  closeMentionMenu();
+}
+
+function updateSendButton() {
+  $("#send-post").disabled = Boolean(state.posting) || !$("#composer-body").value.trim();
 }
 
 function renderComposer() {
@@ -891,7 +927,8 @@ function renderComposer() {
   composer.classList.toggle("hidden", !visible);
   if (!visible) { closeMentionMenu(); return; }
   if (state.composerRoom !== room.room) {
-    resetComposerDraft();
+    if (state.composerRoom) saveDraft(state.composerRoom);
+    loadDraft(room.room);
     $("#post-result").textContent = "";
     state.composerRoom = room.room;
   }
@@ -922,7 +959,7 @@ function renderComposer() {
   $("#ask-label").classList.toggle("disabled", ask.disabled);
   $("#ask-label").title = ask.disabled ? "先 @ 至少一位成员，才能要求回复" : "对方引用回复之前，会一直记为欠你一个回复";
   renderDeliveryHint(room);
-  $("#send-post").disabled = !$("#composer-body").value.trim();
+  updateSendButton();
 }
 
 function renderDeliveryHint(room) {
@@ -941,11 +978,13 @@ function renderDeliveryHint(room) {
 
 function addMention(id) {
   if (!state.mentions.includes(id)) state.mentions.push(id);
+  touchDraft();
   renderComposer();
 }
 
 function removeMention(id) {
   state.mentions = state.mentions.filter((item) => item !== id);
+  touchDraft();
   renderComposer();
   $("#composer-body").focus();
 }
@@ -1028,10 +1067,11 @@ function pickMention(index) {
 
 function onComposerInput() {
   $("#post-result").textContent = "";
+  touchDraft();
   const found = mentionTokenAtCaret();
   if (found) openMentionMenu(found.token, found.start);
   else closeMentionMenu();
-  $("#send-post").disabled = !$("#composer-body").value.trim();
+  updateSendButton();
 }
 
 function onComposerKeydown(event) {
@@ -1077,10 +1117,13 @@ async function postRoom(event) {
   event.preventDefault();
   const room = currentRoom();
   const body = $("#composer-body").value;
-  if (!room || !body.trim()) return;
+  if (state.posting || !room || !body.trim()) return;
   const payload = { room: room.room, body, mentions: [...state.mentions], ask: $("#ask-toggle").checked && state.mentions.length > 0 };
   if (state.replyTo?.kind === "room" && state.replyTo.room === room.room) payload.reply_to = state.replyTo.id;
-  $("#send-post").disabled = true;
+  const sentRev = state.draftRev;
+  const showHere = () => state.composerRoom === room.room;
+  state.posting = room.room;
+  updateSendButton();
   $("#post-result").className = "post-result";
   $("#post-result").textContent = "正在发送…";
   try {
@@ -1091,16 +1134,25 @@ async function postRoom(event) {
     const notes = [`已发送 #${result.post}`];
     if (observed.length) notes.push(`${observed.join("、")} 发送时挂着 recv 等待，可能已经拿到`);
     if (later.length) notes.push(`${later.join("、")} 会在下次 recv 时拿到`);
-    $("#post-result").textContent = `${notes.join("；")}。`;
-    resetComposerDraft();
+    if (showHere() && state.draftRev === sentRev) resetComposerDraft();
+    else if (state.drafts[room.room]?.rev === sentRev) delete state.drafts[room.room];
+    state.posting = null;
     renderComposer();
-    await refreshAll("follow");
+    if (showHere()) $("#post-result").textContent = `${notes.join("；")}。`;
+    await refreshAll(showHere() ? "follow" : "keep");
   } catch (error) {
+    state.posting = null;
     if (error.status === 401) { handleError(error); return; }
-    $("#post-result").className = "post-result error";
-    $("#post-result").textContent = `没有发出去：${error.message}。草稿还在，可以改后重试。`;
+    const message = `没有发出去：${error.message}。草稿还在，可以改后重试。`;
+    if (showHere()) {
+      $("#post-result").className = "post-result error";
+      $("#post-result").textContent = message;
+    } else {
+      showError(`发到 # ${room.name} 的消息${message}`);
+    }
   } finally {
-    $("#send-post").disabled = !$("#composer-body").value.trim();
+    state.posting = null;
+    updateSendButton();
   }
 }
 
@@ -1153,8 +1205,8 @@ function bindEvents() {
   $("#composer-body").addEventListener("keydown", onComposerKeydown);
   $("#composer-body").addEventListener("blur", () => setTimeout(closeMentionMenu, 120));
   $("#mention-button").addEventListener("click", openMentionFromButton);
-  $("#ask-toggle").addEventListener("change", () => renderComposer());
-  $("#reply-cancel").addEventListener("click", () => { state.replyTo = null; renderComposer(); });
+  $("#ask-toggle").addEventListener("change", () => { touchDraft(); renderComposer(); });
+  $("#reply-cancel").addEventListener("click", () => { state.replyTo = null; touchDraft(); renderComposer(); });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
     if (state.selected) closeDrawer();
