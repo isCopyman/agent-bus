@@ -23,6 +23,8 @@ let resetInFlight = false;
 let loadingMore = false;
 let selectGen = 0;
 let draftSeq = 0;
+let postSeq = 0;
+let activePost = 0;
 
 const HARNESS = {
   claude: "Claude", codex: "Codex", grok: "Grok", gemini: "Gemini",
@@ -1122,6 +1124,14 @@ async function postRoom(event) {
   if (state.replyTo?.kind === "room" && state.replyTo.room === room.room) payload.reply_to = state.replyTo.id;
   const sentRev = state.draftRev;
   const showHere = () => state.composerRoom === room.room;
+  const token = ++postSeq;
+  const release = () => {
+    if (activePost !== token) return;
+    activePost = 0;
+    state.posting = null;
+    updateSendButton();
+  };
+  activePost = token;
   state.posting = room.room;
   updateSendButton();
   $("#post-result").className = "post-result";
@@ -1136,12 +1146,12 @@ async function postRoom(event) {
     if (later.length) notes.push(`${later.join("、")} 会在下次 recv 时拿到`);
     if (showHere() && state.draftRev === sentRev) resetComposerDraft();
     else if (state.drafts[room.room]?.rev === sentRev) delete state.drafts[room.room];
-    state.posting = null;
+    release();
     renderComposer();
     if (showHere()) $("#post-result").textContent = `${notes.join("；")}。`;
     await refreshAll(showHere() ? "follow" : "keep");
   } catch (error) {
-    state.posting = null;
+    release();
     if (error.status === 401) { handleError(error); return; }
     const message = `没有发出去：${error.message}。草稿还在，可以改后重试。`;
     if (showHere()) {
@@ -1151,8 +1161,7 @@ async function postRoom(event) {
       showError(`发到 # ${room.name} 的消息${message}`);
     }
   } finally {
-    state.posting = null;
-    updateSendButton();
+    release();
   }
 }
 
