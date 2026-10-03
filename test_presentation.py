@@ -26,10 +26,12 @@ def item(**changes):
 
 
 class PresentationTests(unittest.TestCase):
-    def test_text_option_is_recv_only_and_json_stays_default(self):
+    def test_text_option_is_recv_or_history_only_and_json_stays_default(self):
         parser = build_parser()
         self.assertFalse(parser.parse_args(["recv"]).text)
         self.assertTrue(parser.parse_args(["recv", "--text"]).text)
+        self.assertFalse(parser.parse_args(["history"]).text)
+        self.assertTrue(parser.parse_args(["history", "--text"]).text)
         for command in ("read", "owed"):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 parser.parse_args([command, "--text"])

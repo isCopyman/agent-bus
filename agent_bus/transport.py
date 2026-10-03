@@ -39,7 +39,7 @@ RECV_RESPONSE_GRACE = 2.0  # HTTP response/child cleanup only, never a new wait 
 REMOTE_COMMANDS = {
     "whoami", "name", "contacts", "claim", "retire", "register", "ls",
     "send", "recv", "ack", "requeue", "inbox", "owed", "leave", "quit",
-    "room", "rooms", "post", "read", "mark-read", "eject", "gc", "hook-context",
+    "room", "rooms", "post", "read", "mark-read", "eject", "gc", "hook-context", "history",
 }
 
 
@@ -349,12 +349,13 @@ def _remote_ack_deliveries(args, token, parsed):
 
 
 def _remote_command(args, raw_argv):
-    text_output = args.cmd == "recv" and getattr(args, "text", False)
+    text_output = args.cmd in ("recv", "history") and getattr(args, "text", False)
 
     def emit_result(obj):
         if text_output:
-            from .presentation import format_recv
-            print(format_recv(obj, code=2), end="", flush=True)
+            from .presentation import format_recv, format_history
+            formatter = format_history if args.cmd == "history" else format_recv
+            print(formatter(obj, code=2), end="", flush=True)
         else:
             _out(obj)
 
@@ -401,7 +402,7 @@ def _remote_command(args, raw_argv):
     actor_commands = {
         "whoami", "name", "contacts", "claim", "retire", "register", "send",
         "recv", "ack", "requeue", "inbox", "owed", "leave", "quit", "room",
-        "rooms", "post", "read", "mark-read",
+        "rooms", "post", "read", "mark-read", "history",
     }
     if args.cmd in actor_commands and _session_arg(args):
         argv = _replace_option(argv, "--session", _session_arg(args))
@@ -476,7 +477,8 @@ def _remote_command(args, raw_argv):
             delivery_failed = False
             if parsed is not None:
                 try:
-                    _download_remote_attachments(parsed, args.url, token, args.ca)
+                    if args.cmd != "history":
+                        _download_remote_attachments(parsed, args.url, token, args.ca)
                 except (OSError, ValueError, urllib.error.HTTPError,
                         urllib.error.URLError) as e:
                     msg = parsed.get("msg") if isinstance(parsed, dict) else None
@@ -512,13 +514,14 @@ def _remote_command(args, raw_argv):
                 stdout = json.dumps(parsed, ensure_ascii=False) + "\n"
             code = 2 if delivery_failed else int(result.get("code", 1))
             if text_output:
-                from .presentation import format_recv
+                from .presentation import format_recv, format_history
                 timeout = args.timeout if sliced_recv and args.timeout > 0 else None
                 if parsed is not None:
-                    stdout = format_recv(parsed, code=code, wait_timeout=timeout)
+                    stdout = (format_history(parsed, code=code) if args.cmd == "history"
+                              else format_recv(parsed, code=code, wait_timeout=timeout))
                 else:
-                    stdout = (f"Unrecognized recv response (exit {code})\n" + stdout
-                              if stdout else f"Receive returned no result (exit {code})\n")
+                    stdout = (f"Unrecognized {args.cmd} response (exit {code})\n" + stdout
+                              if stdout else f"{args.cmd} returned no result (exit {code})\n")
             if stdout:
                 sys.stdout.write(stdout)
             if result.get("stderr"):

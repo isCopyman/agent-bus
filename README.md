@@ -161,6 +161,48 @@ Direct-message content is retained in a permanent communication ledger.
 Garbage collection may remove old terminal inbox delivery rows, but it does not
 remove the canonical direct messages or their referenced attachment snapshots.
 
+## Read-only history
+
+`history` queries permanent chat records; unlike `recv` or ordinary room `read`,
+it never receives/ACKs work, marks a room read, clears reply debt, or updates
+contact activity. It is a daily query command, not a delivery repair command.
+
+```sh
+bus history --text                         # your DMs, including ACKed messages
+bus history --with u9 --text               # your two-way DM conversation with u9
+bus history --contact u7 --with u9 --text   # any two contacts' DMs
+bus history --contact u9 --text            # their DMs + posts they sent / explicitly mentioned in
+bus history --room r4 --text               # complete room history, even if you are not a member
+bus history --contact u9 --room r4 --text  # that person's interactions in this room
+bus history --kind all --search "design draft" --since 2026-10-01T00:00:00Z
+```
+
+Any enrolled contact may query any other contact or room under the existing
+authenticated local trust model; there is no per-contact history ACL. Retired
+contacts, archived rooms, and DM history whose delivery rows were garbage-collected
+remain queryable. A contact's room interactions mean authored posts and explicit
+mentions, not every post in every room they belong to. Follow notifications are
+not duplicate chat messages. System-origin DMs are included; standalone delivery
+or system events without a chat ledger record are not a delivery audit trail.
+
+Without a scope, history defaults to your DMs. `--kind dm|room|all` narrows the
+selected scope (or selects your room interactions). `--with` selects a DM pair
+and cannot combine with `--room`. `--search` uses ANDed, Unicode-casefolded literal
+terms across bodies and attachment filenames, not file contents; quote phrases.
+`--since` / `--until` are inclusive ISO-8601 or Unix times; timezone-less dates
+mean UTC. Results are newest first, default `--limit 50`, maximum 200.
+Repeat the same filters with `--cursor <next_cursor>` for older results. Cursors
+use timestamp/type/ID ordering and initial per-ledger ID ceilings, excluding
+new inserts even with backdated timestamps; they are not snapshots of later
+name changes or delivery status updates.
+
+JSON is default; `--text` is client-side formatting. `dm:N` and `post:N` are
+ledger references, **not** interchangeable with inbox IDs for `send --reply-to`.
+Original `needs_reply` is historical metadata, not a current debt report.
+Attachments are metadata only, without server paths or automatic downloads;
+use the owner console (`bus ui`) to inspect/download them. The history path opens
+an existing compatible database read-only and never creates or migrates one.
+
 ## Rooms
 
 Use rooms for shared decisions, handoffs, and context several participants need.
@@ -301,7 +343,7 @@ daemon owns it; every other runtime uses HTTP(S). See [docs/network.md](docs/net
 
 ```bash
 python test_bus.py
-python -m unittest test_transport test_presentation -v
+python -m unittest test_transport test_presentation test_history test_windows_launcher -v
 node --test test_ui.cjs
 ```
 

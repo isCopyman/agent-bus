@@ -6,7 +6,8 @@ import secrets
 import sys
 
 from . import transport
-from .db import SchemaError, connect, resolve_db
+from .db import SchemaError, connect, connect_readonly, resolve_db
+from .history import cmd_history
 from .identity import (
     cmd_claim,
     cmd_contacts,
@@ -86,7 +87,7 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="agent-bus: durable contacts, direct messages, and shared rooms",
         epilog="""commands:
-  Daily      whoami, contacts, send, recv, owed
+  Daily      whoami, contacts, send, recv, owed, history
   Rooms      rooms, room, post, read
   Identity   name, claim, retire
   Maintenance inbox, ack, requeue, setup, doctor, ui, serve, client-config,
@@ -151,6 +152,20 @@ Run `bus COMMAND --help` for command-specific options.""")
     owed.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     owed.add_argument("--outgoing", action="store_true",
                       help="list tracked requests you sent that have no linked reply yet")
+
+    history = sub.add_parser("history", parents=[common],
+                             description="read-only chat history; not inbox delivery or marking read")
+    history.add_argument("--contact", help="any uN: DMs plus room posts sent by or explicitly mentioning them")
+    history.add_argument("--with", dest="with_contact", help="DM pair: you (or --contact) and this uN")
+    history.add_argument("--room", help="all history in rN; with --contact, only their interactions")
+    history.add_argument("--kind", choices=("dm", "room", "all"))
+    history.add_argument("--search", nargs="+", metavar="TEXT",
+                         help="AND literal body/attachment-name terms; quote phrases")
+    history.add_argument("--since", help="inclusive ISO-8601 time (naive=UTC) or Unix timestamp")
+    history.add_argument("--until", help="inclusive ISO-8601 time (naive=UTC) or Unix timestamp")
+    history.add_argument("--limit", type=int, default=50, help="1..200; default 50, newest first")
+    history.add_argument("--cursor", help="next_cursor from the same filters")
+    history.add_argument("--text", action="store_true", help="readable client output instead of JSON")
 
     leave = sub.add_parser("leave", parents=[common])
     leave.add_argument("--as", dest="role", help=argparse.SUPPRESS)
@@ -258,7 +273,10 @@ Run `bus COMMAND --help` for command-specific options.""")
 
 def _emit(obj, args=None):
     code = 0 if obj.get("ok") else 2
-    if args is not None and args.cmd == "recv" and getattr(args, "text", False):
+    if args is not None and args.cmd == "history" and getattr(args, "text", False):
+        from .presentation import format_history
+        print(format_history(obj, code=code), end="", flush=True)
+    elif args is not None and args.cmd == "recv" and getattr(args, "text", False):
         from .presentation import format_recv
         timeout = args.timeout if args.wait and args.timeout > 0 else None
         print(format_recv(obj, code=code, wait_timeout=timeout), end="", flush=True)
@@ -342,9 +360,9 @@ def main():
     if args.url and args.cmd in transport.REMOTE_COMMANDS:
         raise SystemExit(transport.remote_command(args, raw_argv))
 
-    args._db_path = resolve_db(args.db)
+    args._db_path = resolve_db(args.db, create_parent=args.cmd != "history")
     try:
-        conn = connect(args._db_path)
+        conn = (connect_readonly if args.cmd == "history" else connect)(args._db_path)
     except SchemaError as exc:
         out = {"ok": False, "error": exc.code, "detail": exc.detail}
         if exc.hint:
@@ -361,6 +379,7 @@ def main():
             "import-legacy": cmd_import_legacy,
             "room": cmd_room, "rooms": cmd_rooms, "post": cmd_post,
             "read": cmd_read, "mark-read": cmd_mark_read,
+            "history": cmd_history,
         }
         if args.cmd == "hook-context":
             raise SystemExit(cmd_hook_context(conn, args))

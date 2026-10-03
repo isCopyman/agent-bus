@@ -5,6 +5,7 @@ import sqlite3
 import re
 import time
 import unicodedata
+from pathlib import Path
 
 SCHEMA_VERSION = 6
 
@@ -17,11 +18,29 @@ class SchemaError(RuntimeError):
         self.hint = hint
 
 
-def resolve_db(arg):
+def resolve_db(arg, *, create_parent=True):
     path = arg or os.environ.get("BUS_DB") \
         or os.path.join(os.path.expanduser("~"), ".agent-bus", "bus.db")
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if create_parent:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     return path
+
+
+def connect_readonly(path):
+    """Open an existing schema without creating, repairing, or migrating it."""
+    try:
+        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.OperationalError as exc:
+        raise SchemaError("history-db-unavailable", "cannot open existing history database") from exc
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        conn.close()
+        raise SchemaError("history-schema-mismatch",
+                          f"history requires schema {SCHEMA_VERSION}; found {version}",
+                          "upgrade the daemon separately; history never migrates databases")
+    return conn
 
 
 def connect(path):

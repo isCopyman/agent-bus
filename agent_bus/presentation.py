@@ -1,6 +1,42 @@
 """Pure, client-side receive presentation; never reads or acknowledges inboxes."""
 import json
 import re
+from datetime import datetime, timezone
+
+
+def format_history(result, *, code=0):
+    """Historical ledger IDs are not inbox IDs; never suggest delivery/reply actions."""
+    if not isinstance(result, dict):
+        return "Unrecognized history result: " + _dump(result) + "\n"
+    if not result.get("ok") or code:
+        return f"Error (exit {code or 2}): " + _dump(result) + "\n"
+    lines = [f"History ({len(result.get('messages', []))}) | newest first | read-only",
+             "Historical records only; use recv/owed to receive work and check reply obligations."]
+    for message in result.get("messages", []):
+        sender = message["from"]
+        stamp = datetime.fromtimestamp(message["created"], timezone.utc).isoformat()
+        lines.append(f"{message['ref']} | {stamp} | From: {sender['name']} ({sender['contact'] or 'system'})")
+        if message.get("to"):
+            recipient = message["to"]
+            lines.append(f"To: {recipient['name']} ({recipient['contact']})")
+        if message.get("room"):
+            room = message["room"]
+            lines.append(f"Room: {room['name']} ({room['room']})")
+            lines.append("Mentions: " + _dump(message.get("mentions", [])))
+        if message.get("reply_to"):
+            lines.append("In reply to ledger " + message["reply_to"])
+        if "needs_reply" in message:
+            lines.append(f"Original request needs_reply={str(message['needs_reply']).lower()} (not current debt)")
+        if "delivery" in message:
+            lines.append("Delivery evidence: " + _dump(message["delivery"]))
+        for attachment in message.get("attachments", []):
+            lines.append("Attachment metadata: " + _dump(attachment))
+        lines.extend(["Body:\n" + message["body"], "===="])
+    if result.get("attachment_hint"):
+        lines.append(result["attachment_hint"])
+    if result.get("next_cursor"):
+        lines.append("Next page: repeat the same filters with --cursor " + result["next_cursor"])
+    return "\n".join(lines) + "\n"
 
 
 def _dump(value):

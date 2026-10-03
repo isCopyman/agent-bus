@@ -126,6 +126,8 @@ console can inspect all persisted DMs. Do not send secrets through either route.
 
 ## WAITING
 
+Use `bus history --help` for read-only after-the-fact records (including ACKed DMs), never as a substitute for receiving work with `recv`.
+
 Use `recv --text` for readable messages; read background output files with a
 UTF-8-aware file/Read tool, not `cat` to the console or ad-hoc Python parsing.
 
