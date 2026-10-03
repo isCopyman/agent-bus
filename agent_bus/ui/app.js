@@ -965,11 +965,21 @@ function maskCode(text) {
 
 function mentionHits(text, room) {
   const labels = mentionLabels(room);
+  const writer = state.bootstrap.writer?.contact;
+  const addresses = new Set(room.members
+    .filter((member) => !member.left && member.contact !== writer)
+    .map((member) => member.contact));
   const masked = maskCode(text).toLowerCase();
   const hits = [];
   for (let i = 0; i < masked.length; i += 1) {
     if (masked[i] !== "@" || (i > 0 && /[a-z0-9_.-]/.test(masked[i - 1]))) continue;
     const rest = masked.slice(i + 1);
+    const address = rest.match(/^u[1-9][0-9]*(?![a-z0-9_-])/)?.[0];
+    if (address && addresses.has(address)) {
+      hits.push({ start: i, end: i + 1 + address.length, label: address, ids: [address] });
+      i += address.length;
+      continue;
+    }
     const hit = labels.find(({ label }) => rest.startsWith(label.toLowerCase())
       && !/[a-z0-9_-]/.test(rest[label.length] || ""));
     if (!hit) continue;
@@ -996,7 +1006,7 @@ function deriveMentions(room) {
 
 function uniqueLabelFor(member, room) {
   const labels = mentionLabels(room);
-  const unique = (label) => Boolean(label)
+  const unique = (label) => Boolean(label) && !/^u[1-9][0-9]*$/i.test(label)
     && labels.find((item) => item.label.toLowerCase() === label.toLowerCase())?.ids.length === 1;
   const name = contactById(member.contact)?.name;
   if (unique(member.alias)) return member.alias;
@@ -1247,6 +1257,11 @@ async function postRoom(event) {
   const room = currentRoom();
   const body = $("#composer-body").value;
   if (state.posting || !room || !body.trim()) return;
+  deriveMentions(room);
+  if (state.ambiguous.length) {
+    renderComposer();
+    return;
+  }
   const payload = { room: room.room, body, mentions: [...state.mentions], ask: $("#ask-toggle").checked && state.mentions.length > 0 };
   if (state.replyTo?.kind === "room" && state.replyTo.room === room.room) payload.reply_to = state.replyTo.id;
   const sentRev = state.draftRev;
