@@ -209,6 +209,17 @@ inside short transactions. Claim is the server's last operation before
 producing response bytes. The client downloads attachments and ACKs before
 returning control to the model.
 
+Remote positive-timeout waits retry connection refusal/reset/timeout only during
+health preflight and the receive request: at most three retries per failed call,
+after 0.5, 1, and 2 seconds. A monotonic deadline covers preflight, all slices, and
+backoff; each attempt recomputes the remaining receive budget. No retry starts
+after that deadline. HTTP socket timeouts allow a separate two-second response
+grace for child cleanup and transport, not a fresh receive budget. A completed
+empty wait is still a successful empty result. Authentication, protocol, TLS,
+and binding errors are not retried. Sends/posts, nonwaiting receives, attachment
+downloads, and delivery ACKs retain their existing non-retrying behavior. Lost
+receive responses still rely on the existing lease expiry and stable message IDs.
+
 When no wait call exists, no delivery is attempted. Items remain pending. The
 daemon does not persist a wait, online, working, heartbeat, stalled, or
 automatic-reassignment state. Its parent HTTP process may count currently

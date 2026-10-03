@@ -1474,6 +1474,12 @@ def test_remote_roundtrip(tmp):
         ended_bob = next(item for item in ended_cards if item["contact"] == "u2")
         check("daemon records an advisory last-wait-ended timestamp",
               not ended_bob["wait_active"] and ended_bob["last_wait_ended_at"] is not None)
+        idle_start = time.monotonic()
+        idle = remote("recv", "--session", "bbbbbb-remote", "--wait", "--all",
+                      "--timeout", "0.3")
+        check("remote full empty wait allows response transport without a false timeout",
+              idle["ok"] and not idle["messages"]
+              and time.monotonic() - idle_start < 3)
     finally:
         server.terminate()
         try:

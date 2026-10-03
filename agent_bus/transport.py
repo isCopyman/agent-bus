@@ -2,6 +2,8 @@
 """Authenticated HTTP transport and client configuration for agent-bus."""
 import base64
 import contextlib
+import datetime
+import errno
 import hashlib
 import hmac
 import http.server
@@ -19,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import types
 import urllib.error
 import urllib.parse
@@ -31,6 +34,8 @@ from .db import SCHEMA_VERSION, connect, resolve_db
 DEFAULT_DAEMON_URL = "http://127.0.0.1:7777"
 DEFAULT_RECV_SLICE = 30.0
 DEFAULT_DELIVERY_LEASE = 60.0
+RECV_RETRY_DELAYS = (0.5, 1.0, 2.0)
+RECV_RESPONSE_GRACE = 2.0  # HTTP response/child cleanup only, never a new wait budget.
 REMOTE_COMMANDS = {
     "whoami", "name", "contacts", "claim", "retire", "register", "ls",
     "send", "recv", "ack", "requeue", "inbox", "owed", "leave", "quit",
@@ -257,13 +262,49 @@ def _replace_option(argv, flag, value):
     return result
 
 
-def _remote_request(args, token, command, argv, stdin_text, uploads):
+def _remote_request(args, token, command, argv, stdin_text, uploads, timeout=None):
     payload = json.dumps({"command": command, "argv": argv,
                           "stdin": stdin_text, "uploads": uploads,
                           "client_protocol": PROTOCOL_VERSION}).encode("utf-8")
+    request_timeout = _remote_timeout(argv)
+    if timeout is not None:
+        request_timeout = min(request_timeout, timeout)
     with _http_call(args.url, "/v1/command", token, data=payload, ca=args.ca,
-                    timeout=_remote_timeout(argv)) as response:
+                    timeout=request_timeout) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _transient_wait_error(error):
+    # HTTP status errors, TLS/authentication failures and malformed responses
+    # are not temporary connection failures. Do not retry mutations either.
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    if isinstance(error, ssl.SSLError):
+        return False
+    return (isinstance(error, (ConnectionRefusedError, ConnectionResetError, TimeoutError))
+            or isinstance(error, OSError) and (
+                error.errno in (errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT,
+                                10061, 10054, 10060)
+                or getattr(error, "winerror", None) in (10061, 10054, 10060)))
+
+
+def _recv_wait_call(call, deadline):
+    """Retry one waiting receive/preflight, never delivery work or mutations."""
+    for attempt in range(len(RECV_RETRY_DELAYS) + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("recv wait deadline exhausted during connection recovery")
+        try:
+            return call(remaining)
+        except (urllib.error.URLError, OSError) as error:
+            if not _transient_wait_error(error) or attempt == len(RECV_RETRY_DELAYS):
+                raise
+            delay = RECV_RETRY_DELAYS[attempt]
+            if delay >= deadline - time.monotonic():
+                raise
+            time.sleep(delay)
 
 
 def _delivered_messages(parsed):
@@ -310,10 +351,18 @@ def _remote_command(args, raw_argv):
         _out({"ok": False, "error": "network-token-required",
               "hint": "set BUS_TOKEN or BUS_TOKEN_FILE; do not put tokens in chat"})
         return 2
-    try:
+    sliced_recv = args.cmd == "recv" and args.wait
+    deadline = time.monotonic() + max(0.0, args.timeout) if sliced_recv else None
+    # Preserve --wait --timeout 0 as a single nonblocking receive; no retries.
+    retry_wait = sliced_recv and args.timeout > 0
+
+    def get_health(remaining=10):
         with _http_call(args.url, "/v1/health", token, ca=args.ca,
-                        timeout=10) as response:
-            health = json.loads(response.read().decode("utf-8"))
+                        timeout=min(10, remaining + RECV_RESPONSE_GRACE)) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    try:
+        health = _recv_wait_call(get_health, deadline) if retry_wait else get_health()
         if health.get("protocol") != PROTOCOL_VERSION:
             _out({"ok": False, "error": "protocol-mismatch",
                   "client_protocol": PROTOCOL_VERSION,
@@ -383,19 +432,23 @@ def _remote_command(args, raw_argv):
             discovered = session_title(args.client_harness, hook_session, transcript_path)
             if discovered:
                 argv = _replace_option(argv, "--client-session-title", discovered)
-    sliced_recv = args.cmd == "recv" and args.wait
-    deadline = time.monotonic() + max(0.0, args.timeout) if sliced_recv else None
     client_slice = max(0.1, float(os.environ.get(
         "BUS_REMOTE_RECV_SLICE", DEFAULT_RECV_SLICE)))
+
+    def receive(remaining):
+        # Recompute both timeouts after backoff; never restart the user's budget.
+        slice_timeout = min(client_slice, remaining)
+        request_argv = _replace_option(argv, "--timeout", slice_timeout)
+        return _remote_request(args, token, args.cmd, request_argv, stdin_text,
+                               uploads, timeout=slice_timeout + RECV_RESPONSE_GRACE)
+
     try:
         while True:
-            request_argv = argv
-            if sliced_recv:
-                remaining = max(0.0, deadline - time.monotonic())
-                request_argv = _replace_option(
-                    argv, "--timeout", min(client_slice, remaining))
-            result = _remote_request(
-                args, token, args.cmd, request_argv, stdin_text, uploads)
+            if retry_wait:
+                result = _recv_wait_call(receive, deadline)
+            else:
+                result = _remote_request(
+                    args, token, args.cmd, argv, stdin_text, uploads)
             stdout = result.get("stdout", "")
             parsed = None
             if stdout.strip():
@@ -469,6 +522,14 @@ remote_command = _remote_command
 class _BusHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        # One timestamped record, including the traceback; no request headers/body.
+        sys.stderr.write(f"[{timestamp}] request handler error from {client_address!r}\n"
+                         + traceback.format_exc())
+        sys.stderr.flush()
 
     def begin_wait(self, session):
         from .identity import binding_matches
@@ -616,11 +677,11 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         for name, value in (headers or {}).items():
             self.send_header(name, value)
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            self.close_connection = True
 
     def _json(self, status, obj, headers=None):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")

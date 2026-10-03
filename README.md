@@ -295,6 +295,7 @@ daemon owns it; every other runtime uses HTTP(S). See [docs/network.md](docs/net
 
 ```bash
 python test_bus.py
+python -m unittest test_transport -v
 node --test test_ui.cjs
 ```
 
@@ -309,4 +310,6 @@ permanent owner-query history and authenticated browser handoff, shared rooms,
 mentions and asks, byte-safe reads and room-history search,
 follow coalescing, claim and retire/eject, schema import/guards, hooks,
 generated skill content, legacy command compatibility, and authenticated HTTP
-round trips.
+round trips. Transport fault-injection tests cover bounded receive-only retries,
+deadline/response-grace boundaries, unchanged ACK behavior, disconnected response
+writes, timestamped server errors, and the listener backlog.
