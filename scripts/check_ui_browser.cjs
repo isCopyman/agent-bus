@@ -20,7 +20,7 @@ const assert = require('node:assert/strict');
       contact: `u${i + 1}`, name: i === 0 ? 'Owner' : i < 3 ? 'opus-1' : `reviewer-${i}`,
       kind: i === 0 ? 'human' : 'agent', harness: i % 2 ? 'claude' : 'codex',
       title: i === 1 ? '设计评审 · AgentBus' : i === 2 ? '前端实现 · 群聊与私聊' : `测试会话 ${i}`,
-      cwd: 'agent-bus', last_activity_at: now, retired: false,
+      cwd: 'agent-bus', last_activity_at: now, retired: false, wait_active: i === 1,
     }));
     const conversations = Array.from({ length: 29 }, (_, i) => ({
       contacts: ['u2', `u${i + 3}`], message_count: 8, last_from: 'u2',
@@ -59,6 +59,16 @@ const assert = require('node:assert/strict');
     await page.waitForFunction(() => document.querySelector('.message-body')?.textContent.startsWith('双人私聊'));
     assert.match(await page.locator('#scope-title').innerText(), /u2.*u3/s);
     assert.ok(requests.some(url => url.includes('contact=u2') && url.includes('peer=u3')));
+    const identity = await page.locator('#dm-list > button').first().evaluate(row => {
+      const [a, b] = row.querySelectorAll('.contact-avatar');
+      return { colours: [getComputedStyle(a).backgroundColor, getComputedStyle(b).backgroundColor],
+        overlap: a.getBoundingClientRect().bottom > b.getBoundingClientRect().top,
+        icons: row.querySelectorAll('.harness-mark svg').length,
+        wait: row.querySelector('.avatar-wait')?.title };
+    });
+    assert.notEqual(identity.colours[0], identity.colours[1]);
+    assert.equal(identity.overlap, true); assert.equal(identity.icons, 2);
+    assert.match(identity.wait, /不代表在线/);
     await page.screenshot({ path: path.join(output, 'dm-desktop.png') });
     await page.locator('#dm-search').fill('前端实现');
     assert.equal(await page.locator('#dm-list > button').count(), 1);

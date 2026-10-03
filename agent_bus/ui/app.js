@@ -173,6 +173,52 @@ function addressNode(id) {
   return make("span", "addr", id || "");
 }
 
+// Identity colours follow the immutable address, never the mutable name/title.
+function contactTone(id) {
+  if (contactById(id)?.kind === "human") return "contact-human";
+  let hash = 0;
+  for (const char of id || "system") hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return `contact-tone-${hash % 10}`;
+}
+
+function contactAvatar(id, label = nameOf(id), large = false) {
+  const contact = contactById(id);
+  const avatar = make("span", `avatar contact-avatar ${contactTone(id)}${large ? " large" : ""}`);
+  avatar.append(make("span", "avatar-initials", initials(label)));
+  const harness = contact?.kind === "human" ? "human" : contact?.harness;
+  // Small local symbols identify the harness; they are not network-loaded logos.
+  const paths = {
+    human: "M8 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M3 14v-2a5 5 0 0 1 10 0v2",
+    codex: "M2 4l4 4-4 4M9 12h5",
+    claude: "M8 1v14M1 8h14M3 3l10 10M3 13L13 3",
+    grok: "M3 13L13 3M4 4h8v8",
+    gemini: "M8 1Q8 8 15 8Q8 8 8 15Q8 8 1 8Q8 8 8 1Z",
+  };
+  if (harness) {
+    const badge = make("span", "harness-mark");
+    badge.title = harness === "human" ? "人类" : HARNESS[harness] || harness;
+    if (paths[harness]) {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("viewBox", "0 0 16 16");
+      svg.setAttribute("aria-hidden", "true");
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", paths[harness]);
+      svg.append(path); badge.append(svg);
+    } else badge.textContent = harness.slice(0, 1).toUpperCase();
+    avatar.append(badge);
+  }
+  const description = [label, id, harness === "human" ? "人类" : HARNESS[harness] || harness].filter(Boolean);
+  if (contact?.wait_active) {
+    const wait = make("span", "avatar-wait");
+    wait.title = "观察到 recv 等待；不代表在线，也不保证模型会处理消息";
+    avatar.append(wait); description.push(wait.title);
+  }
+  avatar.title = description.join(" · ");
+  avatar.setAttribute("role", "img");
+  avatar.setAttribute("aria-label", avatar.title);
+  return avatar;
+}
+
 /* ---------- navigation ---------- */
 
 function renderBootstrap() {
@@ -249,7 +295,7 @@ function contactButton(contact) {
   text.append(line);
   const sub = contact.retired ? "已退役" : contact.title || contact.cwd || "";
   if (sub) text.append(make("span", "contact-sub", sub));
-  button.append(make("span", "avatar", initials(contact.name)), text, addressNode(contact.contact));
+  button.append(contactAvatar(contact.contact), text, addressNode(contact.contact));
   button.title = [contact.name, contact.contact, contact.title, contact.cwd, contact.machine].filter(Boolean).join(" · ");
   button.addEventListener("click", () => chooseContact(contact.contact));
   return button;
@@ -284,10 +330,8 @@ function conversationButton(item) {
     if (summary) text.append(make("span", "contact-sub identity-sub", summary));
   });
   text.append(make("span", "contact-sub dm-preview", `${nameOf(item.last_from)} · ${item.last_from}：${snippet(item.last_preview, 40)}`));
-  const avatar = make("span", other ? "avatar" : "pair-avatar");
-  avatar.setAttribute("aria-hidden", "true");
-  if (other) avatar.textContent = initials(nameOf(other));
-  else [left, right].forEach((id) => avatar.append(make("span", "avatar", initials(nameOf(id)))));
+  const avatar = other ? contactAvatar(other) : make("span", "pair-avatar");
+  if (!other) [left, right].forEach((id) => avatar.append(contactAvatar(id)));
   button.append(avatar, text,
     make("span", "nav-meta", formatTime(item.last_at, "relative")));
   button.title = `${pairLabel(item.contacts)}\n${item.contacts.map(contactSummary).filter(Boolean).join("\n")}\n${item.message_count} 条私聊 · 最近 ${formatTime(item.last_at, "full")}`;
@@ -526,7 +570,7 @@ function memberRow(member, room, isWriter) {
     if (wait) status.append(wait);
     text.append(status);
   }
-  row.append(make("span", "avatar", initials(member.alias || contact?.name)), text);
+  row.append(contactAvatar(member.contact, member.alias || contact?.name), text);
   return row;
 }
 
@@ -536,7 +580,7 @@ function renderContactCard(panel, contact) {
   panel.append(head);
   const card = make("div", "contact-card");
   const top = make("div", "contact-card-top");
-  top.append(make("span", "avatar large", initials(contact.name)));
+  top.append(contactAvatar(contact.contact, contact.name, true));
   const names = make("div");
   names.append(make("strong", "", contact.name), addressNode(contact.contact));
   top.append(names);
@@ -873,12 +917,12 @@ function messageNode(item, { continued = false, chat = true } = {}) {
   const sender = contactById(item.from_contact);
   const gutter = make("div", "gutter");
   if (continued) gutter.append(make("time", "gutter-time", formatTime(item.created, "clock")));
-  else gutter.append(make("span", "avatar", initials(item.from || item.from_contact)));
+  else gutter.append(contactAvatar(item.from_contact, item.from || item.from_contact));
   const content = make("div", "message-content");
   if (!continued) {
     const head = make("div", "message-head");
     const inRoomScope = item.kind === "room" && item.room === $("#room-filter").value;
-    head.append(make("strong", "author", inRoomScope ? displayName(item.from_contact, room) : item.from || item.from_contact || "系统"));
+    head.append(make("strong", `author ${contactTone(item.from_contact)}`, inRoomScope ? displayName(item.from_contact, room) : item.from || item.from_contact || "系统"));
     const harness = harnessBadge(sender);
     if (harness) head.append(harness);
     head.append(addressNode(item.from_contact));
@@ -980,7 +1024,7 @@ function renderDrawer() {
   body.replaceChildren();
 
   const head = make("div", "detail-author");
-  head.append(make("span", "avatar", initials(item.from || item.from_contact)));
+  head.append(contactAvatar(item.from_contact, item.from || item.from_contact));
   const who = make("div");
   const nameLine = make("div", "member-line");
   nameLine.append(make("strong", "", item.from || item.from_contact || "系统"));
@@ -1385,7 +1429,7 @@ function renderMentionMenu() {
     if (harness) line.append(harness);
     line.append(addressNode(member.contact));
     if (state.mentions.includes(member.contact)) line.append(make("span", "member-sub inline", "已选"));
-    option.append(make("span", "avatar", initials(displayName(member.contact, room))), line);
+    option.append(contactAvatar(member.contact, displayName(member.contact, room)), line);
     const sub = contact?.wait_active ? "观察到 recv 等待" : contact?.title || "";
     if (sub) option.append(make("span", "menu-sub", sub));
     option.addEventListener("mousedown", (event) => { event.preventDefault(); pickMention(index); });

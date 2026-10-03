@@ -20,7 +20,7 @@ function harness() {
     getBoundingClientRect() { return this.rect || { top: 10, bottom: 200, height: 190 }; }
   }
   const nodes = new Map();
-  const document = { hidden: false, createElement: () => new Element(),
+  const document = { hidden: false, createElement: () => new Element(), createElementNS: () => new Element(),
     querySelector: key => { if (!nodes.has(key)) nodes.set(key, new Element()); return nodes.get(key); },
     querySelectorAll: () => [], addEventListener() {} };
   const context = vm.createContext({ document, window: { innerHeight: 800, addEventListener() {} },
@@ -46,6 +46,18 @@ test('same-name DM participants show separate stable addresses and session conte
   assert.match(h.text(row), /opus-1 u2/); assert.match(h.text(row), /opus-1 u3/);
   assert.match(h.text(row), /Claude · 评审会话/); assert.match(h.text(row), /Codex · 实现会话/);
   assert.equal(row.children[0].children.length, 2);
+});
+
+test('identity colour survives rename; avatar shows harness and factual wait marker', () => {
+  const h = harness();
+  const colour = h.run("contactTone('u2')");
+  assert.notEqual(colour, h.run("contactTone('u3')"));
+  h.run("state.bootstrap.contacts[1].name='renamed';state.bootstrap.contacts[1].wait_active=true");
+  assert.equal(h.run("contactTone('u2')"), colour);
+  const avatar = h.run("contactAvatar('u2')");
+  assert.match(avatar.attrs['aria-label'], /Claude.*不代表在线/);
+  assert.equal(avatar.children[1].children[0].attrs.viewBox, '0 0 16 16');
+  assert.equal(h.run("contactTone('u1')"), 'contact-human');
 });
 
 test('DM search matches stable address, session title and harness; empty results are explicit', () => {

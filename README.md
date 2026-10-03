@@ -57,6 +57,12 @@ group posts and sent/received DMs. "All messages" is a separate search entry.
 These are views of the same durable records, not duplicate deliveries. The
 owner console can inspect all DMs; "private" does not hide them from the owner.
 
+Avatar colours are derived from stable contact addresses and reused across
+messages, rooms and DMs. Humans have a separate circular style. Local SVG
+symbols identify the harness without loading external assets. A blue avatar dot
+means only that a receive wait was observed, never "online"; its tooltip states
+that limitation. Colours supplement names and addresses, not replace them.
+
 Human room posts use the same append-only ledger and permission checks as
 `bus post`. In the composer the message text decides who is notified, and the
 list is recomputed on every edit and again on send: deleting an `@` removes

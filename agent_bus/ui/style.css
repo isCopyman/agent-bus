@@ -114,7 +114,7 @@ button:disabled { cursor: not-allowed; }
 .dm-preview { margin-top: 3px; }
 .pair-avatar { position: relative; width: 32px; height: 40px; flex: 0 0 32px; }
 .pair-avatar .avatar { position: absolute; width: 23px; height: 23px; font-size: 9px; border: 2px solid var(--panel); }
-.pair-avatar .avatar:last-child { right: 0; bottom: 0; background: var(--accent-soft); color: var(--accent-ink); }
+.pair-avatar .avatar:last-child { right: 0; bottom: 0; }
 .directory { margin-top: 18px; }
 .directory.inner { margin: 8px 0 0; }
 .directory > summary { cursor: pointer; list-style: none; border-radius: 6px; padding-top: 4px; }
@@ -146,7 +146,26 @@ button:disabled { cursor: not-allowed; }
 .message.continued { margin-top: 0; padding-top: 2px; }
 .message:hover { background: rgba(255,255,255,.75); }
 .message.selected { background: var(--panel); box-shadow: inset 3px 0 0 var(--accent), 0 1px 3px rgba(24,33,44,.06); }
-.message.mine .avatar { background: var(--accent-soft); color: var(--accent-ink); }
+.contact-tone-0 { --contact-bg: #dbeafe; --contact-ink: #1e40af; }
+.contact-tone-1 { --contact-bg: #ede9fe; --contact-ink: #5b21b6; }
+.contact-tone-2 { --contact-bg: #fce7f3; --contact-ink: #9d174d; }
+.contact-tone-3 { --contact-bg: #ffedd5; --contact-ink: #9a3412; }
+.contact-tone-4 { --contact-bg: #fef3c7; --contact-ink: #854d0e; }
+.contact-tone-5 { --contact-bg: #dcfce7; --contact-ink: #166534; }
+.contact-tone-6 { --contact-bg: #ccfbf1; --contact-ink: #115e59; }
+.contact-tone-7 { --contact-bg: #cffafe; --contact-ink: #155e75; }
+.contact-tone-8 { --contact-bg: #ffe4e6; --contact-ink: #9f1239; }
+.contact-tone-9 { --contact-bg: #e0e7ff; --contact-ink: #3730a3; }
+.contact-human { --contact-bg: #e2e8f0; --contact-ink: #334155; }
+.avatar.contact-avatar { position: relative; background: var(--contact-bg); color: var(--contact-ink); }
+.pair-avatar .contact-avatar { position: absolute; }
+.avatar.contact-human { border-radius: 50%; }
+.author { color: var(--contact-ink, var(--ink)); }
+.harness-mark { position: absolute; right: -4px; bottom: -4px; display: grid; place-items: center; width: 15px; height: 15px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--contact-ink); font-size: 9px; }
+.harness-mark svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.avatar-wait { position: absolute; top: -2px; right: -2px; width: 8px; height: 8px; border: 2px solid var(--panel); border-radius: 50%; background: #2563eb; }
+.pair-avatar .harness-mark { width: 12px; height: 12px; right: -3px; bottom: -3px; }
+.pair-avatar .harness-mark svg { width: 9px; height: 9px; }
 .gutter { display: flex; justify-content: center; }
 .gutter-time { visibility: hidden; padding-top: 3px; color: var(--ink-3); font-size: 11px; font-family: var(--mono); }
 .message.continued:hover .gutter-time, .message.continued.selected .gutter-time { visibility: visible; }
