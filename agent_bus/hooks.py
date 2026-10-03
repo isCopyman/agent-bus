@@ -16,6 +16,18 @@ CLAUDE_HOOK = {
 }
 
 
+def quiet_hook_payload(payload):
+    """Unsupported Grok input and subagent events must not act as a parent contact."""
+    if not isinstance(payload, dict):
+        return True
+    if "sessionId" in payload or "hookEventName" in payload:
+        return True  # Grok inherits Claude's config; camelCase is intentionally unsupported.
+    event = payload.get("hook_event_name", "")
+    if event in ("SubagentStart", "SubagentStop", "subagent_start", "subagent_stop"):
+        return True
+    return any(payload.get(key) for key in ("agent_id", "agentId", "subagent_id", "subagentId"))
+
+
 def cmd_hook_context(conn, args):
     payload = {}
     try:
@@ -24,6 +36,8 @@ def cmd_hook_context(conn, args):
             payload = json.loads(raw)
     except (json.JSONDecodeError, OSError):
         payload = {}
+    if quiet_hook_payload(payload):
+        return 0
     supplied = payload.get("session_id") or session_arg(args)
     matches = binding_matches(conn, supplied, active_only=True) if supplied else []
     actor = matches[0] if len(matches) == 1 else None

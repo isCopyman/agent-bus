@@ -98,6 +98,7 @@ class HookNotifyTests(unittest.TestCase):
         self.assertIn("@mention in r1", output["additionalContext"])
         self.assertNotIn("DO_NOT_INJECT", first.stdout)
         self.assertNotIn("test01-session", first.stdout)
+        self.assertNotIn("run bus", first.stdout)
         second = self.call("prompt", self.payload(hook_event_name="UserPromptSubmit"))
         self.assertEqual(second.stdout, "")
         self.expire()
@@ -143,6 +144,9 @@ class HookNotifyTests(unittest.TestCase):
     def test_unbound_malformed_reentrant_and_own_commands_are_silent(self):
         for payload in [self.payload(session_id="unknown-session"), [], {},
                         self.payload(hook_event_name="SessionStart"),
+                        self.payload(hook_event_name="SubagentStop"),
+                        self.payload(agent_id="synthetic-child"),
+                        {"sessionId": "test01-session", "hookEventName": "PostToolUse"},
                         self.payload(tool_input={"command": "bus recv --all"}),
                         self.payload(tool_name="write_stdin")]:
             result = self.call(payload=payload)
@@ -154,6 +158,18 @@ class HookNotifyTests(unittest.TestCase):
                         "git status; bus owed", "bus hook-context --event tool"]:
             self.assertTrue(_bus_tool(self.payload(tool_input={"command": command})), command)
         self.assertFalse(_bus_tool(self.payload()))
+
+    def test_grok_and_subagent_legacy_hooks_cannot_fall_back_to_parent_identity(self):
+        env = {**self.env, "BUS_SERVER_INTERNAL": "1", "BUS_DB": self.db,
+               "BUS_SESSION": "test01-session"}
+        before = self.snapshot()
+        for event in ("session-start", "stop"):
+            for payload in ({"sessionId": "test01-session", "hookEventName": "SessionStart"},
+                            {"session_id": "test01-session", "agent_id": "child"},
+                            {"session_id": "test01-session", "hook_event_name": "SubagentStart"}):
+                result = self.call(event, payload, env)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.snapshot(), before)
 
     def test_network_bad_config_and_no_token_fail_silently(self):
         for changes in [{"BUS_URL": "http://127.0.0.1:1"}, {"BUS_TOKEN": "invalid-token"},

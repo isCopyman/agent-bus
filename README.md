@@ -346,7 +346,8 @@ chain. Messaging and lifecycle correctness do not depend on hook delivery.
 
 PostToolUse adds a best-effort new-mail hint while the agent is working;
 UserPromptSubmit is a fallback. Both emit the harness's `additionalContext` JSON
-only when a bound session has new, unleased DM/mention inbox IDs. They never
+only when a bound session has new, unleased DM/mention inbox IDs. Hints are factual
+statements, not system-like instructions. They never
 include message bodies, receive/lease/ACK anything, clear debts, or enrol contacts.
 Unbound sessions, malformed input, timeouts, and network/configuration failures
 are silent and exit successfully. Bus commands and wait-control calls are skipped.
@@ -367,6 +368,10 @@ remain necessary, and a missed hint cannot consume a message.
 Review new or changed definitions in `/hooks`; it never writes `trusted_hash` or
 enables a trust bypass. Do not assume a fork inherits the parent's bus identity.
 SessionStart diagnostics never print a full session ID.
+Subagent events or inputs with an explicit child-agent ID are silent, so a child
+cannot act as the parent contact. Grok's inherited Claude hooks are deliberately
+silent for its camelCase payloads in this MVP; only Codex/Claude snake_case input
+is supported. Identity comes from the actual session ID, not a `source` label.
 
 ## Network and secrets
 

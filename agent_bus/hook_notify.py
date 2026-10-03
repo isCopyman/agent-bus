@@ -10,6 +10,7 @@ import threading
 import time
 
 from . import PROTOCOL_VERSION
+from .hooks import quiet_hook_payload
 
 EVENTS = {"tool": "PostToolUse", "prompt": "UserPromptSubmit"}
 HOOK_BUDGET = 1.5
@@ -130,12 +131,12 @@ def _message(result):
         elif kind == "mention" and type(room) is int and room > 0:
             labels.append(f"@mention in r{room}")
     summary = "; ".join(dict.fromkeys(labels))
-    return f"[agent-bus] {result['count']} new inbox item(s)" + (f": {summary}" if summary else "") + "; run bus recv --all --text."
+    return f"[agent-bus] {result['count']} new inbox item(s)" + (f" ({summary})" if summary else "") + "."
 
 
 def _notify(args, payload, deadline):
     from . import transport
-    if not isinstance(payload, dict) or args.event not in EVENTS:
+    if quiet_hook_payload(payload) or args.event not in EVENTS:
         return None
     if payload.get("hook_event_name") not in (None, EVENTS[args.event]):
         return None
