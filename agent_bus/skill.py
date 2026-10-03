@@ -219,7 +219,7 @@ Harness recipes:
   loop in JavaScript, not repeated model-issued `write_stdin`/`wait` calls:
 
   ```javascript
-  // @exec: {"yield_time_ms": 14400000}
+  // @exec: {"yield_time_ms": 14460000}
   const chunks = [];
   let r = await tools.exec_command({
     cmd: "bus recv --wait --all --text --timeout 14400",

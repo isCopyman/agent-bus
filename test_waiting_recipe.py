@@ -9,6 +9,12 @@ from agent_bus.skill import REFERENCE_MD
 
 
 class WaitingRecipeTests(unittest.TestCase):
+    def test_outer_window_leaves_at_least_one_minute_for_receive_cleanup(self):
+        recipe = re.search(r"```javascript\n(.*?)\n  ```", REFERENCE_MD["waiting.md"], re.S)[1]
+        pragma = json.loads(re.search(r"// @exec: (\{[^\n]+\})", recipe)[1])
+        bus_seconds = int(re.search(r"bus recv[^\n]+--timeout (\d+)", recipe)[1])
+        self.assertGreaterEqual(pragma["yield_time_ms"], bus_seconds * 1000 + 60000)
+
     @unittest.skipUnless(shutil.which("node"), "Node is needed to execute the JavaScript recipe")
     def test_single_exec_recipe_preserves_every_output_chunk(self):
         recipe = re.search(r"```javascript\n(.*?)\n  ```", REFERENCE_MD["waiting.md"], re.S)[1]
