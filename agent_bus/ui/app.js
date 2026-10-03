@@ -19,6 +19,7 @@ const state = {
   draftRev: 0,
   posting: null,
   readSent: {},
+  loadedScope: null,
 };
 let uiToken = sessionStorage.getItem("agent_bus_ui_token") || "";
 let queryGen = 0;
@@ -259,6 +260,7 @@ function updateActiveNavigation() {
 }
 
 function scopeChanged() {
+  state.loadedScope = null;
   closeDrawer();
   state.sideOpen = false;
   updateActiveNavigation();
@@ -491,6 +493,8 @@ function markRoomRead() {
   if (!chatMode() || $("#contact-filter").value || $("#kind-filter").value !== "all"
     || $("#since-filter").value || $("#until-filter").value) return;
   if (!room.members.some((m) => m.contact === writer && !m.left)) return;
+  // Only messages from a completed load of exactly this view count as seen.
+  if (resetInFlight || state.loadedScope !== queryParams().toString()) return;
   const seen = state.messages.filter((item) => item.kind === "room" && item.room === room.room);
   if (!seen.length) return;
   const upTo = Math.max(...seen.map((item) => item.id));
@@ -608,6 +612,7 @@ async function loadMessages(reset = true, mode = "jump") {
     $("#load-more").disabled = true;
   }
   const signal = reset ? queryController.signal : undefined;
+  const scopeKey = reset ? queryParams().toString() : null;
   if (reset && mode === "jump") showError("");
   try {
     const result = await api(`/v1/ui/messages?${queryParams(reset ? null : state.next)}`, signal ? { signal } : {});
@@ -616,6 +621,7 @@ async function loadMessages(reset = true, mode = "jump") {
     state.messages = reset ? result.messages : [...state.messages, ...result.messages];
     state.next = result.next || null;
     state.pages = reset ? 1 : state.pages + 1;
+    if (reset) state.loadedScope = scopeKey;
     renderTimeline();
     restoreAnchor(reset ? mode : "older", anchor);
     refreshSelectedItem();
