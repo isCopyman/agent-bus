@@ -27,19 +27,25 @@ from .rooms import cmd_mark_read, cmd_post, cmd_read, cmd_room, cmd_rooms
 from .setup import cmd_setup
 
 
-def _harness_name():
-    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
-        return "claude"
-    if os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID"):
-        return "codex"
-    if os.environ.get("GROK_SESSION_ID"):
-        return "grok"
-    return "agent"
-
-
-def _runtime_session():
-    return (os.environ.get("BUS_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID")
-            or os.environ.get("CODEX_SESSION_ID") or os.environ.get("GROK_SESSION_ID"))
+def _runtime_identity(explicit=None):
+    """Resolve credential and harness together; never expose credentials in errors."""
+    candidates = [(os.environ.get(key), harness) for key, harness in (
+        ("CODEX_THREAD_ID", "codex"), ("CODEX_SESSION_ID", "codex"),
+        ("CLAUDE_CODE_SESSION_ID", "claude"), ("GROK_SESSION_ID", "grok"))]
+    candidates = [(value, harness) for value, harness in candidates if value]
+    explicit = explicit or os.environ.get("BUS_SESSION")
+    if explicit:
+        matches = {harness for value, harness in candidates if value == explicit}
+        if len(matches) == 1:
+            return explicit, matches.pop()
+        harnesses = {harness for _, harness in candidates}
+        return explicit, harnesses.pop() if len(harnesses) == 1 else "agent"
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if thread:
+        return thread, "codex"
+    if len({harness for _, harness in candidates}) > 1:
+        raise ValueError("Multiple harness identities found; specify --session or BUS_SESSION.")
+    return candidates[0] if candidates else (None, "agent")
 
 
 def _human_credential(create=False):
@@ -304,7 +310,7 @@ def main():
         if migration:
             raise SystemExit(_emit(migration, args))
     args.db = getattr(args, "db", None)
-    args.session = getattr(args, "session", None) or _runtime_session()
+    explicit_session = getattr(args, "session", None)
     if args.cmd == "ui" and getattr(args, "read_only", False) \
             and getattr(args, "human", False):
         parser_error = "ui cannot combine --human with --read-only"
@@ -313,13 +319,22 @@ def main():
     ui_human_default = args.cmd == "ui" and not getattr(args, "read_only", False)
     use_human = (ui_human_default or getattr(args, "human", False)
                  or os.environ.get("BUS_HUMAN", "").casefold() in ("1", "true", "yes"))
+    runtime_harness = "agent"
+    if use_human or args.cmd in ("serve", "setup", "client-config", "doctor"):
+        args.session = explicit_session or os.environ.get("BUS_SESSION")
+    else:
+        try:
+            args.session, runtime_harness = _runtime_identity(explicit_session)
+        except ValueError as exc:
+            raise SystemExit(_emit({"ok": False, "error": "session-conflict",
+                                    "detail": str(exc)}, args))
     forwarded_human = os.environ.get("BUS_REMOTE_EXECUTION") == "1" and args.session
     if use_human and not forwarded_human:
         args.session = _human_credential(create=args.cmd in ("whoami", "ui"))
     args.ui_write_requested = args.cmd == "ui" and use_human
     args.project = getattr(args, "project", None)
     args.ca = getattr(args, "ca", None)
-    args.client_harness = getattr(args, "client_harness", None) or _harness_name()
+    args.client_harness = getattr(args, "client_harness", None) or runtime_harness
     args.client_cwd_label = getattr(args, "client_cwd_label", None) or os.path.basename(os.getcwd())
     args.client_machine_name = getattr(args, "client_machine_name", None) or machine_name()
     args.client_session_title = getattr(args, "client_session_title", None)
