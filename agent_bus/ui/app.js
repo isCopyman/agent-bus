@@ -192,9 +192,12 @@ function renderBootstrap() {
     button.title = `${room.name} · ${room.room} · ${room.members.filter((m) => !m.left).length} 位成员 · ${room.post_count} 条消息${room.archived ? " · 已归档" : ""}`;
     button.append(make("span", "nav-glyph", room.archived ? "◇" : "#"), make("span", "label", room.name));
     const mine = writer && room.members.find((member) => member.contact === writer && !member.left);
-    if (mine?.pending_mentions) button.append(make("span", "count-pill mention", `@${mine.pending_mentions}`));
-    if (mine?.unread_posts) button.append(make("span", "count-pill", String(mine.unread_posts)));
-    else button.append(make("span", "nav-meta", room.last_post_at ? formatTime(room.last_post_at, "relative") : ""));
+    if (mine?.pending_mentions) {
+      const pill = make("span", "count-pill mention", `@${mine.pending_mentions}`);
+      pill.title = "这个群里 @ 你的消息数（网页查看不会把它们标为已处理）";
+      button.append(pill);
+    }
+    button.append(make("span", "nav-meta", room.last_post_at ? formatTime(room.last_post_at, "relative") : ""));
     button.addEventListener("click", () => chooseRoom(room.room));
     roomList.append(button);
   });
