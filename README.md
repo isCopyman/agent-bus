@@ -24,6 +24,10 @@ creates/uses the token file without printing it:
 powershell -ExecutionPolicy Bypass -File .\scripts\start_bus_server.ps1
 ```
 
+For a windowless background daemon independent of Claude/Codex's process
+container, use the [Windows Task Scheduler launcher](docs/windows-background.md).
+It provides Install/Start/Stop/Status, preserving the existing database and token.
+
 The database defaults to `~/.agent-bus/bus.db`; attachments live in the sibling
 `blobs/` directory. Clients use HTTP even on the daemon machine. Docker normally
 uses `http://host.docker.internal:7777`; remote/LAN deployments should use a VPN

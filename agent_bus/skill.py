@@ -21,6 +21,10 @@ attachments, source control, or this skill. A unique session prefix of at least
 six characters may authenticate later commands, but initial enrolment uses the
 latest complete runtime session ID.
 
+For Windows daemon startup, read `references/daemon-ops.md` first. A persistent
+daemon must be launched independently of the agent application's AppX job;
+a hidden shell or detached child alone is not sufficient.
+
 ## BOOT (once per session)
 
 1. Take the current ID from the latest SessionStart notice or runtime
@@ -180,6 +184,36 @@ the package/daemon upgrade. Schema-3 still requires the explicit legacy import.
 
 Run `bus setup --scope global` after package upgrades. Hooks are optional and
 must be installed explicitly. CLI stdout/stderr is UTF-8.
+
+## Windows background ownership
+
+Prefer the installed Windows Task Scheduler launcher for the persistent daemon:
+
+```powershell
+$busManager = Join-Path $env:USERPROFILE '.agent-bus/windows/windows_bus_task.ps1'
+& $busManager -Action Status
+& $busManager -Action Start
+bus doctor
+```
+
+Daemon operation requires user authorization; ordinary client participation
+does not authorize installing, starting, or stopping a shared service. Do not
+restart a healthy daemon. If this launcher is absent, the local agent-bus
+repository supplies `scripts/windows_bus_task.ps1 -Action Install -Pythonw
+<installed-pythonw.exe>`; read `docs/windows-background.md` before installing.
+Installation may require UAC; it does not enable automatic login/boot startup.
+
+Do not start a long-lived `bus serve` directly from Claude Desktop/other packaged
+agent shells, even with a hidden window, Start-Process, or a detached process.
+It can retain the application's old AppX job after an update and block relaunch
+with 0x80070020. Use Task Scheduler (or an independently configured service).
+The foreground `start_bus_server.ps1` remains for short-lived development only.
+
+`-Action Stop` stops only the owned scheduled task; it disconnects pending HTTP
+waits, so obtain authorization before stopping an active shared daemon. Preserve
+the existing bus.db, blobs, token, and client settings. Never kill unrelated
+Python/Node processes or start a second database owner. Status checks health, not
+agent liveness. The background log is `.agent-bus/windows-background.log`.
 """,
     "docker-remote.md": """
 # Docker and remote clients
