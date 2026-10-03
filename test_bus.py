@@ -1317,6 +1317,9 @@ def test_remote_roundtrip(tmp):
         remote_env["BUS_URL"] = url
         remote_env["BUS_TOKEN_FILE"] = token_file
         remote_env["BUS_HUMAN_CREDENTIAL"] = os.path.join(tmp, "remote-human-credential")
+        # Deterministically exercise a valid token_urlsafe credential starting '-'.
+        with open(remote_env["BUS_HUMAN_CREDENTIAL"], "w", encoding="utf-8") as stream:
+            stream.write("-synthetic-human-credential-for-http-regression")
         remote_env["BUS_DOWNLOAD_DIR"] = os.path.join(tmp, "remote-downloads")
 
         def remote(*argv, expect=0):

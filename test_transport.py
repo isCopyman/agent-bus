@@ -23,14 +23,15 @@ class Clock:
 
 
 class RemoteWaitTests(unittest.TestCase):
-    def run_command(self, events, command="recv", wait=True, timeout=30, text=False):
+    def run_command(self, events, command="recv", wait=True, timeout=30, text=False,
+                    session="synthetic-test-session"):
         self.clock = Clock()
         self.calls = []
         events = {key: list(value) for key, value in events.items()}
         args = types.SimpleNamespace(
             cmd=command, wait=wait, timeout=timeout, db=None,
             url="http://test.invalid", ca=None, client_token_file=None,
-            session="synthetic-test-session", client_harness="codex",
+            session=session, client_harness="codex",
             client_cwd_label="test", sender=None, text=text)
         argv = [command]
         if command == "recv":
@@ -76,6 +77,36 @@ class RemoteWaitTests(unittest.TestCase):
         self.raw_output = output.getvalue()
         self.output = self.raw_output if text else json.loads(self.raw_output)
         return code
+
+    def test_leading_hyphen_session_survives_command_and_delivery_ack(self):
+        from agent_bus.cli import build_parser
+        credential = "-synthetic-human-credential"
+        self.assertEqual(self.run_command({}, session=credential), 0)
+        for stage, _, payload, _ in self.calls:
+            if payload:
+                self.assertEqual(build_parser().parse_args(payload["argv"]).session, credential)
+        self.assertEqual([call[0] for call in self.calls], ["health", "recv", "ack"])
+
+    def test_session_replacement_accepts_hyphen_and_deduplicates(self):
+        from agent_bus.cli import build_parser
+        for argv in (["whoami", "--human"],
+                     ["whoami", "--session", "old", "--session=older"],
+                     ["whoami", "--session=-old"]):
+            with self.subTest(argv=argv):
+                result = bus._replace_option(argv, "--session", "-synthetic-human-credential")
+                self.assertEqual(sum(item.startswith("--session=") for item in result), 1)
+                self.assertEqual(build_parser().parse_args(result).session,
+                                 "-synthetic-human-credential")
+
+    def test_leading_hyphen_session_survives_room_read_confirmation(self):
+        from agent_bus.cli import build_parser
+        response = {"code": 0, "stdout": json.dumps({"ok": True, "room": "r1",
+                                                   "advance_to": 7, "posts": []})}
+        self.assertEqual(self.run_command({"read": [response]}, command="read",
+                                         session="-synthetic-human-credential"), 0)
+        mark = next(call[2] for call in self.calls if call[0] == "mark-read")
+        self.assertEqual(build_parser().parse_args(mark["argv"]).session,
+                         "-synthetic-human-credential")
 
     def test_text_renders_after_ack_without_forwarding_format_flag(self):
         self.assertEqual(self.run_command({}, text=True), 0)

@@ -241,7 +241,8 @@ def _remote_timeout(argv):
 
 
 def _replace_option(argv, flag, value):
-    """Return argv with one canonical `flag value` pair."""
+    """Canonicalize an option; credentials use equals form for leading hyphens."""
+    replacement = [flag + "=" + str(value)] if flag == "--session" else [flag, str(value)]
     result = []
     found = False
     skip = False
@@ -251,17 +252,17 @@ def _replace_option(argv, flag, value):
             continue
         if item == flag:
             if not found:
-                result.extend([flag, str(value)])
+                result.extend(replacement)
                 found = True
             skip = True
         elif item.startswith(flag + "="):
             if not found:
-                result.extend([flag, str(value)])
+                result.extend(replacement)
                 found = True
         else:
             result.append(item)
     if not found:
-        result.extend([flag, str(value)])
+        result.extend(replacement)
     return result
 
 
@@ -327,7 +328,7 @@ def _remote_ack_deliveries(args, token, parsed):
         if not isinstance(delivery, dict) or not delivery.get("ack_required"):
             continue
         ack_argv = ["ack", str(msg["id"]), "--attempt", str(delivery["attempt"]),
-                    "--session", _session_arg(args)]
+                    "--session=" + _session_arg(args)]
         if getattr(args, "role", None):
             ack_argv.extend(["--as", args.role])
         if getattr(args, "project", None):
@@ -494,7 +495,7 @@ def _remote_command(args, raw_argv):
                     delivery_failed = True
                 if not delivery_failed and args.cmd == "read" and parsed.get("advance_to"):
                     mark_argv = ["mark-read", "--room", parsed["room"], "--post",
-                                 str(parsed["advance_to"]), "--session", _session_arg(args)]
+                                 str(parsed["advance_to"]), "--session=" + _session_arg(args)]
                     mark_result = _remote_request(args, token, "mark-read", mark_argv, "", [])
                     try:
                         mark = json.loads(mark_result.get("stdout") or "{}")
