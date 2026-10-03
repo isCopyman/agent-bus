@@ -1253,6 +1253,44 @@ def test_owner_ui_http(tmp):
                                 token=writer_token, origin=url, expect=400)
         check("owner UI read rejects a cutoff outside the room or of the wrong type",
               cross_room["error"] == "post-not-in-room" and bad_cutoff["error"] == "bad-ui-read")
+        sys.path.insert(0, HERE)
+        import types
+        from agent_bus.db import connect as bus_connect
+        from agent_bus.rooms import ui_mark_read
+        class RevokeOnFirstCommit:
+            """Leaves the room from another connection at the first commit, i.e.
+            exactly where a check-then-commit-then-write sequence has a gap."""
+
+            def __init__(self, conn):
+                self._conn = conn
+                self._revoked = False
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def commit(self):
+                self._conn.commit()
+                if not self._revoked:
+                    self._revoked = True
+                    other = sqlite3.connect(db, timeout=5)
+                    other.execute("UPDATE room_members SET left_at=1 WHERE room_id=1 AND contact_id=3")
+                    other.commit()
+                    other.close()
+
+        raced_conn = bus_connect(db)
+        try:
+            raced = ui_mark_read(RevokeOnFirstCommit(raced_conn), types.SimpleNamespace(
+                session=human_credential, room="r1", post=later))
+        finally:
+            raced_conn.close()
+        restore = sqlite3.connect(db, timeout=5)
+        restore.execute("UPDATE room_members SET left_at=NULL WHERE room_id=1 AND contact_id=3")
+        restore.commit()
+        restore.close()
+        check("owner UI read re-checks membership inside its write transaction",
+              raced.get("error") == "not-room-member"
+              and {post: acked for kind, post, acked in human_items() if kind == "mention"}
+              == first_acked)
         run(db, "post", "--room", "r1", "--session", "bbbbbb", "--body", "answered",
             "--reply-to", posted["post"])
         check("a linked reply removes the item from the owner's outgoing list",

@@ -616,7 +616,10 @@ def cmd_read(conn, args):
 
 def ui_mark_read(conn, args):
     """A human saw a room up to a post in the web UI: advance their cursor and ACK
-    their mentions up to it. Reading is not replying, so reply debt is untouched."""
+    their mentions up to it. Reading is not replying, so reply debt is untouched.
+    Identity, membership and the cutoff are checked inside the write transaction."""
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
     actor, room, _, error = _require_member(conn, args, allow_archived=True)
     if error:
         return error
@@ -628,8 +631,6 @@ def ui_mark_read(conn, args):
     if not exists:
         conn.rollback()
         return {"ok": False, "error": "post-not-in-room"}
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
     conn.execute("UPDATE room_members SET last_read_post_id=MAX(last_read_post_id,?) "
                  "WHERE room_id=? AND contact_id=?",
                  (args.post, room["id"], actor["contact_id"]))

@@ -491,11 +491,18 @@ function markRoomRead() {
   if (!chatMode() || $("#contact-filter").value || $("#kind-filter").value !== "all"
     || $("#since-filter").value || $("#until-filter").value) return;
   if (!room.members.some((m) => m.contact === writer && !m.left)) return;
-  const timeline = $("#timeline");
-  if (timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight > 48) return;
   const seen = state.messages.filter((item) => item.kind === "room" && item.room === room.room);
   if (!seen.length) return;
   const upTo = Math.max(...seen.map((item) => item.id));
+  // The newest rendered post itself must be on screen: inside the timeline's
+  // visible box and inside the window (the whole page scrolls on narrow screens).
+  const node = $(`#timeline-items [data-key="room:${upTo}"]`);
+  if (!node) return;
+  const rect = node.getBoundingClientRect();
+  const box = $("#timeline").getBoundingClientRect();
+  const top = Math.max(box.top, 0);
+  const bottom = Math.min(box.bottom, window.innerHeight);
+  if (rect.height === 0 || rect.bottom <= top || rect.top >= bottom) return;
   if ((state.readSent[room.room] || 0) >= upTo) return;
   state.readSent[room.room] = upTo;
   api("/v1/ui/read", { method: "POST", body: JSON.stringify({ room: room.room, up_to_post: upTo }) })
@@ -1414,7 +1421,10 @@ function bindEvents() {
   $("#refresh").addEventListener("click", () => refreshAll("keep"));
   $("#load-more").addEventListener("click", () => loadMessages(false));
   let readTimer = 0;
-  $("#timeline").addEventListener("scroll", () => { clearTimeout(readTimer); readTimer = setTimeout(markRoomRead, 400); });
+  const scheduleRead = () => { clearTimeout(readTimer); readTimer = setTimeout(markRoomRead, 400); };
+  $("#timeline").addEventListener("scroll", scheduleRead);
+  window.addEventListener("scroll", scheduleRead, { passive: true });
+  window.addEventListener("resize", scheduleRead);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) markRoomRead(); });
   $("#toggle-side").addEventListener("click", () => { state.sideOpen = !state.sideOpen; renderScope(); });
   $("#drawer-close").addEventListener("click", closeDrawer);
