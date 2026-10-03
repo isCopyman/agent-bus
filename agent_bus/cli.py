@@ -168,8 +168,9 @@ Run `bus COMMAND --help` for command-specific options.""")
     history.add_argument("--limit", type=int, default=50, help="1..200; default 50, newest first")
     history.add_argument("--cursor", help="next_cursor from the same filters")
     history.add_argument("--before", help="exclude this dm:N/post:N and all later records")
-    history.add_argument("--around", help="dm:N/post:N with conversation context; only --limit/--text may accompany")
+    history.add_argument("--around", help="dm:N/post:N with conversation context; only --limit/--text/--verbose may accompany")
     history.add_argument("--text", action="store_true", help="readable client output instead of JSON")
+    history.add_argument("--verbose", action="store_true", help="include delivery/request evidence in --text; JSON unchanged")
 
     leave = sub.add_parser("leave", parents=[common])
     leave.add_argument("--as", dest="role", help=argparse.SUPPRESS)
@@ -276,7 +277,7 @@ def _emit(obj, args=None):
     code = 0 if obj.get("ok") else 2
     if args is not None and args.cmd == "history" and getattr(args, "text", False):
         from .presentation import format_history
-        print(format_history(obj, code=code), end="", flush=True)
+        print(format_history(obj, code=code, verbose=args.verbose), end="", flush=True)
     elif args is not None and args.cmd == "recv" and getattr(args, "text", False):
         from .presentation import format_recv
         timeout = args.timeout if args.wait and args.timeout > 0 else None

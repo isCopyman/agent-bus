@@ -1,6 +1,8 @@
 """History ledger, no-write, pagination, and real HTTP/CLI regression tests."""
 import base64
 import contextlib
+import copy
+from datetime import datetime
 import io
 import json
 import os
@@ -174,10 +176,31 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("dm:1", output)
         self.assertIn("post:1", output)
         self.assertIn("报告 STRASSE.txt", output)
-        self.assertIn("inbox_id", output)
+        self.assertNotIn("Delivery:", output)
+        self.assertNotIn("Original request:", output)
+        self.assertIn("Inbox #11", format_history(result, verbose=True))
         for secret in ("C:/private", "NEVER_EXPOSE", "test01-session", "--reply-to"):
             self.assertNotIn(secret, output + json.dumps(result))
         self.assertEqual(result["messages"][-2]["attachments"][0]["size"], 42)
+
+    def test_compact_text_local_minutes_routes_mentions_and_verbose(self):
+        result = self.query("--contact", "u2")
+        original = copy.deepcopy(result)
+        output = format_history(result)
+        self.assertIn(f"dm:2 | {datetime.fromtimestamp(100).strftime('%m-%d %H:%M')} | agent2(u2) → agent1(u1) | re dm:1", output)
+        self.assertIn("提及: @agent2(u2)", output)
+        self.assertIn("附件: 报告 STRASSE.txt (42B)", output)
+        self.assertNotIn('"contact"', output)
+        self.assertNotIn('"inbox_id"', output)
+        self.assertNotIn("needs_reply", output)
+        self.assertNotIn("+00:00", output)
+        verbose = format_history(result, verbose=True)
+        self.assertIn("Delivery: Inbox #11; ACKed", verbose)
+        self.assertIn("Original request: reply requested", verbose)
+        self.assertIn("SHA256: " + "a" * 64, verbose)
+        self.assertEqual(original, result)
+        result["messages"][-2]["attachments"][0]["size"] = 15 * 1024
+        self.assertIn("(15KB)", format_history(result))
 
     def test_unicode_literal_search_filename_and_time_filters(self):
         self.assertEqual(self.refs(self.query("--search", "中文", "straße")), ["dm:1"])
@@ -273,6 +296,12 @@ class HistoryTests(unittest.TestCase):
             text = subprocess.run([*command, "--text"], env=env, capture_output=True, timeout=10)
             self.assertEqual(text.returncode, 0, text.stderr + text.stdout)
             self.assertEqual(text.stdout.decode("utf-8"), format_history(result).replace("\n", os.linesep))
+            verbose_json = subprocess.run([*command, "--verbose"], env=env, capture_output=True, timeout=10)
+            self.assertEqual(verbose_json.returncode, 0, verbose_json.stderr + verbose_json.stdout)
+            self.assertEqual(json.loads(verbose_json.stdout), result)
+            verbose_text = subprocess.run([*command, "--text", "--verbose"], env=env, capture_output=True, timeout=10)
+            self.assertEqual(verbose_text.returncode, 0, verbose_text.stderr + verbose_text.stdout)
+            self.assertEqual(verbose_text.stdout.decode("utf-8"), format_history(result, verbose=True).replace("\n", os.linesep))
             # Include attachment-bearing DMs on the HTTP path too.
             command += ["--cursor", result["next_cursor"]]
             page = subprocess.run(command, env=env, capture_output=True, timeout=10)

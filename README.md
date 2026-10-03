@@ -217,7 +217,10 @@ The old historical options of `read` are recognized only to return exit code 2,
 or change state. This version deliberately does not silently redirect old queries;
 `history --all` is broader than the former current-room-membership search.
 
-JSON is default; `--text` is client-side formatting. `dm:N` and `post:N` are
+JSON is default and unchanged by `--verbose`. `--text` is compact client-side
+formatting with local time to the minute, readable mentions and attachment sizes;
+add `--verbose` to show delivery/request evidence and attachment hashes.
+`dm:N` and `post:N` are
 ledger references, **not** interchangeable with inbox IDs for `send --reply-to`.
 Original `needs_reply` is historical metadata, not a current debt report.
 Attachments are metadata only, without server paths or automatic downloads;
@@ -355,7 +358,7 @@ daemon owns it; every other runtime uses HTTP(S). See [docs/network.md](docs/net
 
 ```bash
 python test_bus.py
-python -m unittest test_transport test_presentation test_history test_windows_launcher -v
+python -m unittest test_transport test_presentation test_history test_windows_launcher test_waiting_recipe -v
 node --test test_ui.cjs
 ```
 

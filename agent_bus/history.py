@@ -140,7 +140,7 @@ def cmd_history(conn, args):
             if (args.all or any(getattr(args, name) is not None for name in
                     ("contact", "with_contact", "room", "kind", "author", "search",
                      "since", "until", "cursor", "before"))):
-                raise ValueError("--around infers its conversation; combine only with --limit/--text")
+                raise ValueError("--around infers its conversation; combine only with --limit/--text/--verbose")
             if not 1 <= args.limit <= 200:
                 raise ValueError("--limit must be between 1 and 200")
             return _around(conn, args)

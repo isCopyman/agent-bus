@@ -129,7 +129,7 @@ def _strip_transport_args(argv):
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg == "--text":
+        if arg in ("--text", "--verbose"):
             i += 1
             continue
         if arg in ("--url", "--ca"):
@@ -354,8 +354,9 @@ def _remote_command(args, raw_argv):
     def emit_result(obj):
         if text_output:
             from .presentation import format_recv, format_history
-            formatter = format_history if args.cmd == "history" else format_recv
-            print(formatter(obj, code=2), end="", flush=True)
+            rendered = (format_history(obj, code=2, verbose=getattr(args, "verbose", False))
+                        if args.cmd == "history" else format_recv(obj, code=2))
+            print(rendered, end="", flush=True)
         else:
             _out(obj)
 
@@ -517,7 +518,7 @@ def _remote_command(args, raw_argv):
                 from .presentation import format_recv, format_history
                 timeout = args.timeout if sliced_recv and args.timeout > 0 else None
                 if parsed is not None:
-                    stdout = (format_history(parsed, code=code) if args.cmd == "history"
+                    stdout = (format_history(parsed, code=code, verbose=getattr(args, "verbose", False)) if args.cmd == "history"
                               else format_recv(parsed, code=code, wait_timeout=timeout))
                 else:
                     stdout = (f"Unrecognized {args.cmd} response (exit {code})\n" + stdout
@@ -1086,7 +1087,7 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
         if command not in REMOTE_COMMANDS or not isinstance(argv, list):
             self._json(403, {"ok": False, "error": "command-not-allowed"})
             return
-        forbidden = ("--db", "--url", "--ca", "--token", "--token-file", "--text")
+        forbidden = ("--db", "--url", "--ca", "--token", "--token-file", "--text", "--verbose")
         if any(a == f or a.startswith(f + "=") for a in argv for f in forbidden):
             self._json(403, {"ok": False, "error": "server-option-forbidden"})
             return

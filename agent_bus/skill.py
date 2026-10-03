@@ -181,7 +181,7 @@ scope is your DMs; select `--room rN`, `--contact uN`, `--with uN`, or explicitl
 `--all`. Multiple terms are ANDed; shell-quote phrases. Filters include
 `--from uN`, `--since`, `--until`, `--before post:N|dm:N`, and `--cursor` for
 pagination. `--around post:N|dm:N` infers the conversation and shows context;
-combine it only with `--limit` and `--text`. History searches chat bodies and
+combine it only with `--limit`, `--text`, and `--verbose`. History searches chat bodies and
 attachment filenames, not attachment contents, and never advances a room
 cursor or changes inbox/debt state. Any contact may query any record under
 the existing local trust model; attachment files are not downloaded.

@@ -1,10 +1,32 @@
 """Pure, client-side receive presentation; never reads or acknowledges inboxes."""
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 
 
-def format_history(result, *, code=0):
+def _history_time(value):
+    try:
+        return datetime.fromtimestamp(value).strftime("%m-%d %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "unknown time"
+
+
+def _history_contact(contact):
+    address = contact.get("contact")
+    return str(contact.get("name") or "unknown") + (f"({address})" if address else "")
+
+
+def _history_size(value):
+    if not isinstance(value, (int, float)) or value < 0:
+        return ""
+    size = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:g}{unit}" if size == int(size) else f"{size:.1f}{unit}"
+        size /= 1024
+
+
+def format_history(result, *, code=0, verbose=False):
     """Historical ledger IDs are not inbox IDs; never suggest delivery/reply actions."""
     if not isinstance(result, dict):
         return "Unrecognized history result: " + _dump(result) + "\n"
@@ -15,25 +37,42 @@ def format_history(result, *, code=0):
     if result.get("around"):
         lines.append(f"Context around {result['around']} | more older={result['has_more_older']} | more newer={result['has_more_newer']}")
     for message in result.get("messages", []):
-        sender = message["from"]
-        stamp = datetime.fromtimestamp(message["created"], timezone.utc).isoformat()
-        lines.append(f"{message['ref']} | {stamp} | From: {sender['name']} ({sender['contact'] or 'system'})")
+        route = _history_contact(message["from"])
         if message.get("to"):
-            recipient = message["to"]
-            lines.append(f"To: {recipient['name']} ({recipient['contact']})")
+            route += " → " + _history_contact(message["to"])
         if message.get("room"):
             room = message["room"]
-            lines.append(f"Room: {room['name']} ({room['room']})")
-            lines.append("Mentions: " + _dump(message.get("mentions", [])))
+            route += f" → {room['name']}({room['room']})"
+        header = f"{message['ref']} | {_history_time(message['created'])} | {route}"
         if message.get("reply_to"):
-            lines.append("In reply to ledger " + message["reply_to"])
-        if "needs_reply" in message:
-            lines.append(f"Original request needs_reply={str(message['needs_reply']).lower()} (not current debt)")
-        if "delivery" in message:
-            lines.append("Delivery evidence: " + _dump(message["delivery"]))
+            header += " | re " + message["reply_to"]
+        lines.append(header)
+        if message.get("mentions"):
+            lines.append("提及: " + ", ".join("@" + _history_contact(contact)
+                         + (" [requested reply]" if verbose and contact.get("needs_reply") else "")
+                         for contact in message["mentions"]))
+        if verbose and "needs_reply" in message:
+            lines.append("Original request: " + ("reply requested" if message["needs_reply"] else "no reply requested")
+                         + " (historical; use owed for current obligations)")
+        if verbose and "delivery" in message:
+            delivery = message["delivery"]
+            if delivery is None:
+                lines.append("Delivery: no retained evidence (may have been garbage-collected)")
+            else:
+                evidence = [f"Inbox #{delivery['inbox_id']}"]
+                if delivery.get("acked_at") is not None:
+                    evidence.append("ACKed " + _history_time(delivery["acked_at"]))
+                if delivery.get("abandoned_at") is not None:
+                    evidence.append("abandoned " + _history_time(delivery["abandoned_at"]))
+                if len(evidence) == 1:
+                    evidence.append("no recorded ACK or abandonment")
+                lines.append("Delivery: " + "; ".join(evidence))
         for attachment in message.get("attachments", []):
-            lines.append("Attachment metadata: " + _dump(attachment))
-        lines.extend(["Body:\n" + message["body"], "===="])
+            size = _history_size(attachment.get("size"))
+            lines.append("附件: " + attachment.get("name", "attachment") + (f" ({size})" if size else ""))
+            if verbose and attachment.get("sha256"):
+                lines.append("  SHA256: " + attachment["sha256"])
+        lines.extend([message["body"], "===="])
     if result.get("attachment_hint"):
         lines.append(result["attachment_hint"])
     if result.get("next_cursor"):
