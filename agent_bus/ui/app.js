@@ -9,6 +9,9 @@ const state = {
   contextError: "",
   replyTo: null,
   mentions: [],
+  ambiguous: [],
+  ignored: [],
+  ignoredLabels: [],
   menu: { open: false, items: [], index: 0, start: 0 },
   sideOpen: false,
   composerRoom: "",
@@ -329,23 +332,28 @@ function memberCounts(member) {
   const chips = [];
   if (member.unread_posts) chips.push(["未读 " + member.unread_posts, "", "群里还有这么多条它没读到"]);
   if (member.pending_mentions) chips.push(["待收取 @" + member.pending_mentions, "pending", "@ 了它，但它还没用 recv 拿走"]);
-  if (member.owed_replies) chips.push(["欠回复 " + member.owed_replies, "owed", "它已收取要求回复的 @，但还没引用回复"]);
+  if (member.owed_replies) chips.push(["未回复 " + member.owed_replies, "owed", "它已收取跟踪回复的 @，还没引用回复"]);
   return chips;
 }
 
 function waitLine(contact) {
   if (!contact) return null;
-  if (contact.wait_active) {
-    const node = make("span", "wait-line active", "正在 recv 等待");
-    node.title = "此刻观察到它挂着 recv 等待，新消息可能马上被它拿到。这不代表它在线或正在干活。";
-    return node;
+  const hint = "只表示 daemon 此刻是否在处理它的 recv 等待请求，不代表在线或正在干活。";
+  let text;
+  if (contact.wait_active) text = "观察到 recv 等待";
+  else if (!contact.last_wait_ended_at) text = "本次服务启动后暂无等待记录";
+  else {
+    const seconds = Date.now() / 1000 - contact.last_wait_ended_at;
+    if (seconds < 60) text = "刚结束 recv 等待";
+    else if (seconds < 3600) text = `${Math.floor(seconds / 60)} 分钟前结束 recv 等待`;
+    else if (seconds < 86400) text = `${Math.floor(seconds / 3600)} 小时前结束 recv 等待`;
+    else text = `${formatTime(contact.last_wait_ended_at, "relative")} 结束 recv 等待`;
   }
-  if (contact.last_wait_ended_at) {
-    const node = make("span", "wait-line", `上次 recv 等待结束于 ${formatTime(contact.last_wait_ended_at, "relative")}`);
-    node.title = formatTime(contact.last_wait_ended_at, "full");
-    return node;
-  }
-  return null;
+  const node = make("span", `wait-line${contact.wait_active ? " active" : ""}`, text);
+  node.title = contact.last_wait_ended_at && !contact.wait_active
+    ? `${hint}上次结束：${formatTime(contact.last_wait_ended_at, "full")}`
+    : hint;
+  return node;
 }
 
 function renderSidePanel() {
@@ -382,7 +390,7 @@ function renderMembers(panel, room) {
     panel.append(details);
   }
   const legend = make("dl", "legend");
-  [["未读", "群里还没读到的消息数"], ["待收取", "被 @ 了，但还没用 recv 拿走"], ["欠回复", "拿到了要求回复的 @，还没引用回复"]]
+  [["未读", "群里还没读到的消息数"], ["待收取", "被 @ 了，但还没用 recv 拿走"], ["未回复", "拿到了跟踪回复的 @，还没引用回复"]]
     .forEach(([term, text]) => legend.append(make("dt", "", term), make("dd", "", text)));
   panel.append(legend);
 }
@@ -619,14 +627,14 @@ function receiptsNode(item) {
     if (progress) {
       const done = progress.answered === progress.total;
       const chip = make("span", `receipt-summary ${done ? "done" : "owed"}`, `回复 ${progress.answered}/${progress.total}`);
-      chip.title = "要求回复的人里，已经引用这条消息回复的人数";
+      chip.title = "跟踪回复的人里，已经引用这条消息回复的人数";
       receipts.append(chip);
     }
     (item.mentions || []).forEach((mention) => {
       const status = mentionStatus(mention);
       const node = make("span", `receipt ${status.cls}`);
       node.append(make("span", "receipt-who", `@${displayName(mention.contact, room)}`), make("span", "receipt-state", status.text));
-      node.title = `${mention.contact}${mention.needs_reply ? " · 要求回复" : ""}${mention.attempts > 1 ? ` · 投递 ${mention.attempts} 次` : ""}`;
+      node.title = `${mention.contact}${mention.needs_reply ? " · 跟踪回复" : ""}${mention.attempts > 1 ? ` · 投递 ${mention.attempts} 次` : ""}`;
       receipts.append(node);
     });
   } else {
@@ -805,7 +813,7 @@ function renderDrawer() {
         const row = make("div", "receipt-row");
         const name = make("span", "receipt-row-who");
         name.append(make("strong", "", displayName(mention.contact, room)), addressNode(mention.contact));
-        row.append(name, make("span", "receipt-row-ask", mention.needs_reply ? "要求回复" : "仅通知"), make("span", `chip ${status.cls}`, status.text));
+        row.append(name, make("span", "receipt-row-ask", mention.needs_reply ? "跟踪回复" : "仅通知"), make("span", `chip ${status.cls}`, status.text));
         list.append(row);
       });
       section.append(list);
@@ -820,7 +828,7 @@ function renderDrawer() {
     [
       ["发给", `${item.to || "—"} · ${item.to_contact || "—"}`],
       ["收取", item.delivery ? DELIVERY[item.delivery] || item.delivery : "投递记录已清理（消息本身永久保存）"],
-      ["回复", item.needs_reply ? (item.replied ? "对方已回复" : "等对方回复") : "不要求回复"],
+      ["回复", item.needs_reply ? (item.replied ? "对方已回复" : "等对方回复") : "未跟踪回复"],
       ...(item.attempts > 1 ? [["投递次数", String(item.attempts)]] : []),
     ].forEach(([key, value]) => facts.append(make("dt", "", key), make("dd", "", value)));
     section.append(facts);
@@ -890,6 +898,9 @@ function touchDraft() {
 
 function resetComposerDraft() {
   state.mentions = [];
+  state.ambiguous = [];
+  state.ignored = [];
+  state.ignoredLabels = [];
   state.replyTo = null;
   $("#composer-body").value = "";
   $("#ask-toggle").checked = false;
@@ -899,19 +910,23 @@ function resetComposerDraft() {
 
 function saveDraft(roomId) {
   const body = $("#composer-body").value;
-  if (!body && !state.mentions.length && !state.replyTo) {
+  if (!body && !state.replyTo) {
     delete state.drafts[roomId];
     return;
   }
-  state.drafts[roomId] = { body, mentions: [...state.mentions], replyTo: state.replyTo, ask: $("#ask-toggle").checked, rev: state.draftRev };
+  state.drafts[roomId] = {
+    body, replyTo: state.replyTo, ask: $("#ask-toggle").checked, rev: state.draftRev,
+    ignored: [...state.ignored], ignoredLabels: [...state.ignoredLabels],
+  };
 }
 
 function loadDraft(roomId) {
   const draft = state.drafts[roomId];
   delete state.drafts[roomId];
   if (!draft) { resetComposerDraft(); return; }
-  state.mentions = [...draft.mentions];
   state.replyTo = draft.replyTo;
+  state.ignored = [...draft.ignored];
+  state.ignoredLabels = [...draft.ignoredLabels];
   $("#composer-body").value = draft.body;
   $("#ask-toggle").checked = draft.ask;
   state.draftRev = draft.rev;
@@ -919,7 +934,102 @@ function loadDraft(roomId) {
 }
 
 function updateSendButton() {
-  $("#send-post").disabled = Boolean(state.posting) || !$("#composer-body").value.trim();
+  $("#send-post").disabled = Boolean(state.posting) || Boolean(state.ambiguous.length)
+    || !$("#composer-body").value.trim();
+}
+
+/* The message text is the only source of who gets notified: every render
+   re-derives the list from it, so deleted @ disappear and pasted @ count. */
+function mentionLabels(room) {
+  const writer = state.bootstrap.writer?.contact;
+  const index = new Map();
+  const add = (label, id) => {
+    if (!label) return;
+    const key = label.toLowerCase();
+    if (!index.has(key)) index.set(key, { label, ids: new Set() });
+    index.get(key).ids.add(id);
+  };
+  room.members.filter((member) => !member.left && member.contact !== writer).forEach((member) => {
+    add(member.alias, member.contact);
+    add(contactById(member.contact)?.name, member.contact);
+    add(member.contact, member.contact);
+  });
+  return [...index.values()]
+    .map((item) => ({ label: item.label, ids: [...item.ids] }))
+    .sort((a, b) => b.label.length - a.label.length);
+}
+
+function maskCode(text) {
+  return text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, (match) => " ".repeat(match.length));
+}
+
+function mentionHits(text, room) {
+  const labels = mentionLabels(room);
+  const masked = maskCode(text).toLowerCase();
+  const hits = [];
+  for (let i = 0; i < masked.length; i += 1) {
+    if (masked[i] !== "@" || (i > 0 && /[a-z0-9_.-]/.test(masked[i - 1]))) continue;
+    const rest = masked.slice(i + 1);
+    const hit = labels.find(({ label }) => rest.startsWith(label.toLowerCase())
+      && !/[a-z0-9_-]/.test(rest[label.length] || ""));
+    if (!hit) continue;
+    hits.push({ start: i, end: i + 1 + hit.label.length, label: hit.label, ids: hit.ids });
+    i += hit.label.length;
+  }
+  return hits;
+}
+
+function deriveMentions(room) {
+  const present = [];
+  const ambiguous = new Map();
+  mentionHits($("#composer-body").value, room).forEach((hit) => {
+    if (hit.ids.length === 1) {
+      if (!present.includes(hit.ids[0])) present.push(hit.ids[0]);
+    } else if (!state.ignoredLabels.includes(hit.label.toLowerCase())) {
+      ambiguous.set(hit.label.toLowerCase(), hit);
+    }
+  });
+  state.mentions = present.filter((id) => !state.ignored.includes(id));
+  state.ambiguous = [...ambiguous.values()];
+  return present;
+}
+
+function uniqueLabelFor(member, room) {
+  const labels = mentionLabels(room);
+  const unique = (label) => Boolean(label)
+    && labels.find((item) => item.label.toLowerCase() === label.toLowerCase())?.ids.length === 1;
+  const name = contactById(member.contact)?.name;
+  if (unique(member.alias)) return member.alias;
+  if (unique(name)) return name;
+  return member.contact;
+}
+
+function resolveAmbiguous(hit, id) {
+  const textarea = $("#composer-body");
+  const text = textarea.value;
+  const targets = mentionHits(text, currentRoom())
+    .filter((item) => item.label.toLowerCase() === hit.label.toLowerCase());
+  let next = text;
+  [...targets].reverse().forEach((item) => {
+    next = `${next.slice(0, item.start)}@${id}${next.slice(item.end)}`;
+  });
+  textarea.value = next;
+  state.ignored = state.ignored.filter((item) => item !== id);
+  touchDraft();
+  renderComposer();
+}
+
+function chipNode(text, address, buttonText, buttonLabel, onClick, className = "mention-chip") {
+  const chip = make("span", className);
+  chip.append(make("span", "", text));
+  if (address) chip.append(addressNode(address));
+  const button = make("button", "", buttonText);
+  button.type = "button";
+  button.title = buttonLabel;
+  button.setAttribute("aria-label", buttonLabel);
+  button.addEventListener("click", onClick);
+  chip.append(button);
+  return chip;
 }
 
 function renderComposer() {
@@ -934,7 +1044,7 @@ function renderComposer() {
     $("#post-result").textContent = "";
     state.composerRoom = room.room;
   }
-  state.mentions = state.mentions.filter((id) => room.members.some((m) => m.contact === id && !m.left));
+  const present = deriveMentions(room);
   $("#composer-room").textContent = `以 ${state.bootstrap.writer.name} 的身份发到 # ${room.name}`;
   const replying = state.replyTo?.kind === "room" && state.replyTo.room === room.room;
   $("#reply-chip").classList.toggle("hidden", !replying);
@@ -942,53 +1052,68 @@ function renderComposer() {
 
   const chips = $("#mention-chips");
   chips.replaceChildren();
-  chips.classList.toggle("hidden", !state.mentions.length);
-  if (state.mentions.length) chips.append(make("span", "chips-label", "将通知"));
-  state.mentions.forEach((id) => {
-    const chip = make("span", "mention-chip");
-    chip.append(make("span", "", `@${displayName(id, room)}`), addressNode(id));
-    const remove = make("button", "", "×");
-    remove.type = "button";
-    remove.setAttribute("aria-label", `不再通知 ${displayName(id, room)}`);
-    remove.addEventListener("click", () => removeMention(id));
-    chip.append(remove);
-    chips.append(chip);
+  if (state.mentions.length) {
+    chips.append(make("span", "chips-label", "将通知"));
+    state.mentions.forEach((id) => chips.append(chipNode(
+      `@${displayName(id, room)}`, id, "×", `把 @${displayName(id, room)} 当普通文字，不通知`,
+      () => { state.ignored.push(id); touchDraft(); renderComposer(); },
+    )));
+  }
+  const ignoredHere = present.filter((id) => state.ignored.includes(id));
+  if (ignoredHere.length) {
+    chips.append(make("span", "chips-label", "当普通文字"));
+    ignoredHere.forEach((id) => chips.append(chipNode(
+      `@${displayName(id, room)}`, id, "恢复", `恢复通知 @${displayName(id, room)}`,
+      () => { state.ignored = state.ignored.filter((item) => item !== id); touchDraft(); renderComposer(); },
+      "mention-chip muted-chip",
+    )));
+  }
+  state.ambiguous.forEach((hit) => {
+    const row = make("div", "ambiguous-row");
+    row.append(make("span", "", `“@${hit.label}” 对应 ${hit.ids.length} 个人，选一个：`));
+    hit.ids.forEach((id) => {
+      const contact = contactById(id);
+      const pick = make("button", "quiet-button small", `${contact?.title || contact?.name || id} · ${id}`);
+      pick.type = "button";
+      pick.title = `正文里改写成 @${id}`;
+      pick.addEventListener("click", () => resolveAmbiguous(hit, id));
+      row.append(pick);
+    });
+    const plain = make("button", "link-button", "当普通文字");
+    plain.type = "button";
+    plain.addEventListener("click", () => {
+      state.ignoredLabels.push(hit.label.toLowerCase()); touchDraft(); renderComposer();
+    });
+    row.append(plain);
+    chips.append(row);
   });
+  chips.classList.toggle("hidden", !chips.childElementCount);
 
   const ask = $("#ask-toggle");
   ask.disabled = !state.mentions.length;
   if (!state.mentions.length) ask.checked = false;
   $("#ask-label").classList.toggle("disabled", ask.disabled);
-  $("#ask-label").title = ask.disabled ? "先 @ 至少一位成员，才能要求回复" : "对方引用回复之前，会一直记为欠你一个回复";
+  $("#ask-label").title = ask.disabled
+    ? "先 @ 至少一位成员，才能跟踪回复"
+    : "双方都能看到这条在等回复，对方引用回复后自动划掉。不会催促。";
   renderDeliveryHint(room);
   updateSendButton();
 }
 
 function renderDeliveryHint(room) {
   const hint = $("#delivery-hint");
-  if (!state.mentions.length) {
-    hint.textContent = "没有 @ 任何人：消息只写进群记录，不会通知谁。";
+  if (state.ambiguous.length) {
+    hint.textContent = "有重名的 @ 还没选人，选好或标成普通文字后才能发送。";
     return;
   }
+  if (!state.mentions.length) {
+    hint.textContent = "没有通知任何人：消息只写进群记录。";
+    return;
+  }
+  const names = state.mentions.map((id) => displayName(id, room));
   const waiting = state.mentions.filter((id) => contactById(id)?.wait_active).map((id) => displayName(id, room));
-  const later = state.mentions.filter((id) => !contactById(id)?.wait_active).map((id) => displayName(id, room));
-  const parts = [];
-  if (waiting.length) parts.push(`${waiting.join("、")} 此刻挂着 recv 等待，可能马上拿到`);
-  if (later.length) parts.push(`${later.join("、")} 会在下次 recv 时拿到`);
-  hint.textContent = `${parts.join("；")}。发送不会启动或唤醒任何会话。`;
-}
-
-function addMention(id) {
-  if (!state.mentions.includes(id)) state.mentions.push(id);
-  touchDraft();
-  renderComposer();
-}
-
-function removeMention(id) {
-  state.mentions = state.mentions.filter((item) => item !== id);
-  touchDraft();
-  renderComposer();
-  $("#composer-body").focus();
+  const observed = waiting.length ? `；此刻观察到 ${waiting.join("、")} 在 recv 等待，可能很快收取` : "";
+  hint.textContent = `将定向通知 ${names.join("、")}${observed}。发送不会启动或唤醒任何会话。`;
 }
 
 function mentionCandidates(token) {
@@ -1045,7 +1170,7 @@ function renderMentionMenu() {
     line.append(addressNode(member.contact));
     if (state.mentions.includes(member.contact)) line.append(make("span", "member-sub inline", "已选"));
     option.append(make("span", "avatar", initials(displayName(member.contact, room))), line);
-    const sub = contact?.wait_active ? "此刻挂着 recv 等待" : contact?.title || "";
+    const sub = contact?.wait_active ? "观察到 recv 等待" : contact?.title || "";
     if (sub) option.append(make("span", "menu-sub", sub));
     option.addEventListener("mousedown", (event) => { event.preventDefault(); pickMention(index); });
     menu.append(option);
@@ -1057,13 +1182,15 @@ function pickMention(index) {
   if (!choice) return;
   const textarea = $("#composer-body");
   const room = currentRoom();
-  const label = `@${displayName(choice.member.contact, room)} `;
+  const label = `@${uniqueLabelFor(choice.member, room)} `;
   const caret = textarea.selectionStart;
   textarea.value = textarea.value.slice(0, state.menu.start) + label + textarea.value.slice(caret);
   const position = state.menu.start + label.length;
   textarea.setSelectionRange(position, position);
   closeMentionMenu();
-  addMention(choice.member.contact);
+  state.ignored = state.ignored.filter((item) => item !== choice.member.contact);
+  touchDraft();
+  renderComposer();
   textarea.focus();
 }
 
@@ -1073,7 +1200,7 @@ function onComposerInput() {
   const found = mentionTokenAtCaret();
   if (found) openMentionMenu(found.token, found.start);
   else closeMentionMenu();
-  updateSendButton();
+  renderComposer();
 }
 
 function onComposerKeydown(event) {
@@ -1139,11 +1266,11 @@ async function postRoom(event) {
   try {
     const result = await api("/v1/ui/post", { method: "POST", body: JSON.stringify(payload) });
     const delivery = result.mention_delivery || [];
+    const notified = delivery.map((item) => displayName(item.contact, room));
     const observed = delivery.filter((item) => item.wait_observed).map((item) => displayName(item.contact, room));
-    const later = delivery.filter((item) => !item.wait_observed).map((item) => displayName(item.contact, room));
     const notes = [`已发送 #${result.post}`];
-    if (observed.length) notes.push(`${observed.join("、")} 发送时挂着 recv 等待，可能已经拿到`);
-    if (later.length) notes.push(`${later.join("、")} 会在下次 recv 时拿到`);
+    if (notified.length) notes.push(`已保存并定向通知 ${notified.join("、")}，收取情况看消息下方的回执`);
+    if (observed.length) notes.push(`发送时观察到 ${observed.join("、")} 在 recv 等待，可能很快收取`);
     if (showHere() && state.draftRev === sentRev) resetComposerDraft();
     else if (state.drafts[room.room]?.rev === sentRev) delete state.drafts[room.room];
     release();
