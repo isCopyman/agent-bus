@@ -132,6 +132,8 @@ Run `bus COMMAND --help` for command-specific options.""")
     recv.add_argument("--as", dest="role", help=argparse.SUPPRESS)
     recv.add_argument("--wait", action="store_true")
     recv.add_argument("--all", action="store_true")
+    recv.add_argument("--text", action="store_true",
+                      help="readable client output instead of JSON (delivery semantics unchanged)")
     recv.add_argument("--timeout", type=float, default=570.0)
     recv.add_argument("--poll", type=float, default=1000.0)
     recv.add_argument("--delivery-lease", type=float, default=transport.DEFAULT_DELIVERY_LEASE)
@@ -254,9 +256,15 @@ Run `bus COMMAND --help` for command-specific options.""")
     return parser
 
 
-def _emit(obj):
-    transport.emit(obj)
-    return 0 if obj.get("ok") else 2
+def _emit(obj, args=None):
+    code = 0 if obj.get("ok") else 2
+    if args is not None and args.cmd == "recv" and getattr(args, "text", False):
+        from .presentation import format_recv
+        timeout = args.timeout if args.wait and args.timeout > 0 else None
+        print(format_recv(obj, code=code, wait_timeout=timeout), end="", flush=True)
+    else:
+        transport.emit(obj)
+    return code
 
 
 def _not_implemented(args):
@@ -316,7 +324,7 @@ def main():
         try:
             client_cfg, args.client_config_path = transport.load_client_config()
         except ValueError as exc:
-            raise SystemExit(_emit({"ok": False, "error": "bad-client-config", "detail": str(exc)}))
+            raise SystemExit(_emit({"ok": False, "error": "bad-client-config", "detail": str(exc)}, args))
         args.url = (getattr(args, "url", None) or os.environ.get("BUS_URL")
                     or client_cfg.get("url") or transport.default_client_url())
         args.ca = args.ca or os.environ.get("BUS_CA") or client_cfg.get("ca")
@@ -341,7 +349,7 @@ def main():
         out = {"ok": False, "error": exc.code, "detail": exc.detail}
         if exc.hint:
             out["hint"] = exc.hint
-        raise SystemExit(_emit(out))
+        raise SystemExit(_emit(out, args))
     try:
         handlers = {
             "whoami": cmd_whoami, "name": cmd_name, "contacts": cmd_contacts,
@@ -360,7 +368,7 @@ def main():
             result = handlers[args.cmd](conn, args)
         else:
             result = _not_implemented(args)
-        code = _emit(result)
+        code = _emit(result, args)
         if (code == 0 and args.cmd == "read" and result.get("advance_to") is not None
                 and os.environ.get("BUS_REMOTE_EXECUTION") != "1"):
             args.room = result["room"]

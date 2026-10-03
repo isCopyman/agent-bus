@@ -23,7 +23,7 @@ class Clock:
 
 
 class RemoteWaitTests(unittest.TestCase):
-    def run_command(self, events, command="recv", wait=True, timeout=30):
+    def run_command(self, events, command="recv", wait=True, timeout=30, text=False):
         self.clock = Clock()
         self.calls = []
         events = {key: list(value) for key, value in events.items()}
@@ -31,12 +31,14 @@ class RemoteWaitTests(unittest.TestCase):
             cmd=command, wait=wait, timeout=timeout, db=None,
             url="http://test.invalid", ca=None, client_token_file=None,
             session="synthetic-test-session", client_harness="codex",
-            client_cwd_label="test", sender=None)
+            client_cwd_label="test", sender=None, text=text)
         argv = [command]
         if command == "recv":
             argv += ["--all", "--timeout", str(timeout)]
             if wait:
                 argv.append("--wait")
+            if text:
+                argv.append("--text")
         message = {"id": 42, "delivery": {
             "attempt": 2, "ack_required": True, "state": "leased"}}
 
@@ -71,8 +73,56 @@ class RemoteWaitTests(unittest.TestCase):
             if events.get("download"):
                 download.side_effect = events["download"][0]
             code = bus._remote_command(args, argv)
-        self.output = json.loads(output.getvalue())
+        self.raw_output = output.getvalue()
+        self.output = self.raw_output if text else json.loads(self.raw_output)
         return code
+
+    def test_text_renders_after_ack_without_forwarding_format_flag(self):
+        self.assertEqual(self.run_command({}, text=True), 0)
+        self.assertEqual([c[0] for c in self.calls], ["health", "recv", "ack"])
+        self.assertNotIn("--text", self.calls[1][2]["argv"])
+        self.assertIn("Inbox #42", self.output)
+        self.assertNotIn("NOT ACKed", self.output)
+
+    def test_text_and_json_have_identical_requests_and_final_receive_model(self):
+        from agent_bus.presentation import format_recv
+        self.assertEqual(self.run_command({}), 0)
+        json_result = self.output
+        json_requests = [call[2] for call in self.calls]
+        self.assertEqual(self.run_command({}, text=True), 0)
+        self.assertEqual([call[2] for call in self.calls], json_requests)
+        self.assertEqual(self.output, format_recv(json_result))
+
+    def test_text_download_failure_keeps_body_error_and_no_ack(self):
+        self.assertEqual(self.run_command({"download": [TimeoutError("download timeout")]}, text=True), 2)
+        self.assertIn("Error (exit 2)", self.output)
+        self.assertIn("download timeout", self.output)
+        self.assertIn("NOT ACKed", self.output)
+        self.assertNotIn("No new messages", self.output)
+        self.assertEqual([c[0] for c in self.calls], ["health", "recv"])
+
+    def test_text_errors_keep_exit_codes_and_details(self):
+        for stage in ("health", "recv", "ack"):
+            with self.subTest(stage=stage):
+                self.assertEqual(self.run_command({stage: [PermissionError("denied")]}, text=True), 2)
+                self.assertIn("Error (exit 2)", self.output)
+                self.assertIn("denied", self.output)
+                self.assertNotIn("No new messages", self.output)
+
+    def test_text_reports_full_wait_not_empty_transport_slice(self):
+        def empty_slice(limit):
+            self.clock.now += 5
+            return {"code": 0, "stdout": '{"ok":true,"messages":[]}'}
+        self.assertEqual(self.run_command({"recv": [empty_slice] * 2}, timeout=10, text=True), 0)
+        self.assertEqual(self.output, "No new messages (wait 10s timed out)\n")
+        self.assertEqual(sum(c[0] == "recv" for c in self.calls), 2)
+
+    def test_text_ack_rejection_keeps_warning_and_lease(self):
+        rejection = {"code": 2, "stdout": '{"ok":false,"error":"stale-attempt"}'}
+        self.assertEqual(self.run_command({"ack": [rejection]}, text=True), 2)
+        self.assertIn("stale-attempt", self.output)
+        self.assertIn("message bytes arrived but ACK failed", self.output)
+        self.assertIn("NOT ACKed", self.output)
 
     def test_wait_retries_refused_reset_and_timeout_then_acks_once(self):
         for error in (ConnectionRefusedError(10061, "refused"),

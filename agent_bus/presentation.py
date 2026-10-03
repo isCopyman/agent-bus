@@ -1,0 +1,112 @@
+"""Pure, client-side receive presentation; never reads or acknowledges inboxes."""
+import json
+import re
+
+
+def _dump(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _address(value, prefix):
+    return isinstance(value, str) and re.fullmatch(prefix + r"[1-9][0-9]*", value)
+
+
+def _positive_id(value):
+    return type(value) is int and value > 0
+
+
+def _message(message):
+    if not isinstance(message, dict):
+        return "Unrecognized item: " + _dump(message)
+    kind = message.get("kind", "unknown")
+    sender = message.get("from_contact")
+    room = message.get("room")
+    item_id = message.get("id")
+    post_id = message.get("post_id")
+    required = message.get("needs_reply") is True
+    lines = [f"Inbox #{item_id} | From: {message.get('from') or 'unknown'} "
+             f"({sender or 'no contact'}) | {kind}"]
+    if room is not None or message.get("room_name") is not None:
+        lines.append(f"Room: {message.get('room_name') or room} ({room})"
+                     + (f" | Post #{post_id}" if post_id is not None else ""))
+    if "in_reply_to" in message:
+        lines.append(f"In reply to inbox #{message['in_reply_to']}")
+    lines.append("Reply required" if required else "No reply required")
+    reply = None
+    if _address(sender, "u"):
+        if kind == "dm" and _positive_id(item_id):
+            reply = f'bus send --to {sender} --reply-to {item_id} --body "..."'
+        elif kind == "mention" and _address(room, "r") and _positive_id(post_id):
+            reply = (f'bus post --room {room} --reply-to {post_id}'
+                     f' --mention {sender} --body "..."')
+    if reply:
+        lines.append(("Reply required: " if required else "Optional reply: ") + reply)
+    if kind == "follow" and _address(room, "r"):
+        lines.append(f"Read room: bus read --room {room}")
+        if "first_post_id" in message or "last_post_id" in message:
+            lines.append(f"Posts: {message.get('first_post_id')}..{message.get('last_post_id')}"
+                         f" | Count: {message.get('post_count', 'unknown')}")
+    for attachment in message.get("attachments") or []:
+        if isinstance(attachment, dict) and attachment.get("file"):
+            lines.append(f"Attachment: {attachment['file']}"
+                         + (f" ({attachment['name']})" if attachment.get("name") else ""))
+        else:
+            lines.append("Attachment (no local file): " + _dump(attachment))
+    delivery = message.get("delivery") or {}
+    if isinstance(delivery, dict):
+        if delivery.get("redelivered"):
+            lines.append(f"Warning: redelivered; attempt {delivery.get('attempt')}; "
+                         "check the stable inbox ID before repeating work")
+        if delivery.get("ack_required"):
+            lines.append("Warning: delivery NOT ACKed; "
+                         + str(delivery.get("ack_hint") or "inspect JSON delivery details"))
+        if delivery.get("state") not in (None, "acked"):
+            lines.append("Delivery: " + _dump(delivery))
+    else:
+        lines.append("Delivery: " + _dump(delivery))
+    body = message.get("body", "")
+    lines.append("Body:\n" + (body if isinstance(body, str) else _dump(body)))
+    known = {"id", "kind", "from", "from_contact", "to", "to_contact", "body",
+             "created", "dm_id", "in_reply_to", "room", "room_id", "room_name",
+             "post_id", "first_post_id", "last_post_id", "post_count", "needs_reply",
+             "reply_hint", "read_hint", "attachments", "note", "delivery"}
+    extra = {key: value for key, value in message.items() if key not in known}
+    if extra:
+        lines.append("Additional fields: " + _dump(extra))
+    return "\n".join(lines)
+
+
+def format_recv(result, *, code=0, wait_timeout=None):
+    """Render the final receive object, after the existing delivery/ACK path."""
+    if not isinstance(result, dict):
+        return "Unrecognized recv result: " + _dump(result) + "\n"
+    lines = []
+    if not result.get("ok") or code:
+        lines.append(f"Error (exit {code or 2}): {result.get('error') or 'receive/delivery failed'}")
+    for key in ("detail", "hint", "warning", "delivery_error", "delivery_ack_errors"):
+        if key in result:
+            value = result[key]
+            lines.append(f"{key}: " + (value if isinstance(value, str) else _dump(value)))
+    messages = result.get("messages")
+    if messages is None:
+        messages = [result["msg"]] if result.get("msg") is not None else []
+    owed = result.get("owed") or []
+    if not isinstance(messages, list) or not isinstance(owed, list):
+        return "Unrecognized recv result: " + _dump(result) + "\n"
+    if messages or owed:
+        lines.append(f"New messages ({len(messages)})")
+        lines.extend(_message(item) + "\n====" for item in messages)
+        if owed:
+            lines.append(f"Outstanding replies ({len(owed)})")
+            lines.extend(_message(item) + "\n====" for item in owed)
+    elif result.get("ok") and not code:
+        suffix = f" (wait {wait_timeout:g}s timed out)" if wait_timeout is not None else ""
+        lines.append("No new messages" + suffix)
+    if result.get("pending_left"):
+        lines.append(f"Pending messages remaining: {result['pending_left']}")
+    known = {"ok", "error", "detail", "hint", "warning", "delivery_error",
+             "delivery_ack_errors", "messages", "msg", "owed", "pending_left"}
+    extra = {key: value for key, value in result.items() if key not in known}
+    if extra:
+        lines.append("Additional fields: " + _dump(extra))
+    return "\n".join(lines) + "\n"

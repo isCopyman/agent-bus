@@ -129,6 +129,9 @@ def _strip_transport_args(argv):
     i = 0
     while i < len(argv):
         arg = argv[i]
+        if arg == "--text":
+            i += 1
+            continue
         if arg in ("--url", "--ca"):
             i += 2
             continue
@@ -346,9 +349,18 @@ def _remote_ack_deliveries(args, token, parsed):
 
 
 def _remote_command(args, raw_argv):
+    text_output = args.cmd == "recv" and getattr(args, "text", False)
+
+    def emit_result(obj):
+        if text_output:
+            from .presentation import format_recv
+            print(format_recv(obj, code=2), end="", flush=True)
+        else:
+            _out(obj)
+
     token = _token_from_env_or_file(args.client_token_file)
     if not token:
-        _out({"ok": False, "error": "network-token-required",
+        emit_result({"ok": False, "error": "network-token-required",
               "hint": "set BUS_TOKEN or BUS_TOKEN_FILE; do not put tokens in chat"})
         return 2
     sliced_recv = args.cmd == "recv" and args.wait
@@ -364,7 +376,7 @@ def _remote_command(args, raw_argv):
     try:
         health = _recv_wait_call(get_health, deadline) if retry_wait else get_health()
         if health.get("protocol") != PROTOCOL_VERSION:
-            _out({"ok": False, "error": "protocol-mismatch",
+            emit_result({"ok": False, "error": "protocol-mismatch",
                   "client_protocol": PROTOCOL_VERSION,
                   "server_protocol": health.get("protocol"),
                   "server_version": health.get("version"),
@@ -372,11 +384,11 @@ def _remote_command(args, raw_argv):
             return 2
     except (urllib.error.HTTPError, urllib.error.URLError, OSError,
             ValueError, json.JSONDecodeError) as e:
-        _out({"ok": False, "error": "protocol-preflight-failed",
+        emit_result({"ok": False, "error": "protocol-preflight-failed",
               "detail": str(e), "url": args.url})
         return 2
     if args.db:
-        _out({"ok": False, "error": "remote-db-conflict",
+        emit_result({"ok": False, "error": "remote-db-conflict",
               "detail": "--db cannot be used with BUS_URL/--url; the server owns SQLite"})
         return 2
     argv = _canonicalize_attachment_args(_strip_transport_args(list(raw_argv)))
@@ -406,11 +418,11 @@ def _remote_command(args, raw_argv):
     for i in _attachment_value_indices(argv):
         path = os.path.abspath(argv[i])
         if not os.path.isfile(path):
-            _out({"ok": False, "error": "attachment-not-found", "path": path})
+            emit_result({"ok": False, "error": "attachment-not-found", "path": path})
             return 2
         size = os.path.getsize(path)
         if size > max_bytes:
-            _out({"ok": False, "error": "attachment-too-large", "path": path,
+            emit_result({"ok": False, "error": "attachment-too-large", "path": path,
                   "size": size, "limit": max_bytes})
             return 2
         with open(path, "rb") as f:
@@ -498,20 +510,29 @@ def _remote_command(args, raw_argv):
                             "message bytes arrived but ACK failed; affected msgids may be redelivered")
                         delivery_failed = True
                 stdout = json.dumps(parsed, ensure_ascii=False) + "\n"
+            code = 2 if delivery_failed else int(result.get("code", 1))
+            if text_output:
+                from .presentation import format_recv
+                timeout = args.timeout if sliced_recv and args.timeout > 0 else None
+                if parsed is not None:
+                    stdout = format_recv(parsed, code=code, wait_timeout=timeout)
+                else:
+                    stdout = (f"Unrecognized recv response (exit {code})\n" + stdout
+                              if stdout else f"Receive returned no result (exit {code})\n")
             if stdout:
                 sys.stdout.write(stdout)
             if result.get("stderr"):
                 sys.stderr.write(result["stderr"])
-            return 2 if delivery_failed else int(result.get("code", 1))
+            return code
     except urllib.error.HTTPError as e:
         try:
             detail = json.loads(e.read().decode("utf-8"))
         except Exception:
             detail = {"ok": False, "error": "http-error", "status": e.code}
-        _out(detail)
+        emit_result(detail)
         return 2
     except (urllib.error.URLError, OSError, ValueError) as e:
-        _out({"ok": False, "error": "network-unavailable", "detail": str(e),
+        emit_result({"ok": False, "error": "network-unavailable", "detail": str(e),
               "url": args.url})
         return 2
 
@@ -1062,7 +1083,7 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
         if command not in REMOTE_COMMANDS or not isinstance(argv, list):
             self._json(403, {"ok": False, "error": "command-not-allowed"})
             return
-        forbidden = ("--db", "--url", "--ca", "--token", "--token-file")
+        forbidden = ("--db", "--url", "--ca", "--token", "--token-file", "--text")
         if any(a == f or a.startswith(f + "=") for a in argv for f in forbidden):
             self._json(403, {"ok": False, "error": "server-option-forbidden"})
             return

@@ -130,6 +130,12 @@ bus owed --session <current-session>
 bus send --to u3 --reply-to 42 --body "Done" --session <current-session>
 ```
 
+Add `--text` to `recv` for readable message blocks, correctly routed reply
+commands, attachment paths, and a separate outstanding-replies section. JSON
+remains the default. This is client-side presentation only: downloads, ACKs,
+waits, and exit codes are unchanged. Both formats are UTF-8; read background
+output files with a UTF-8-aware file tool instead of re-parsing JSON by hand.
+
 A human operator enrols with `bus whoami --human --name <name>` and explicitly
 adds `--human` to later commands (or sets `BUS_HUMAN=1`). Missing session data
 never silently falls back to the human credential.
@@ -295,7 +301,7 @@ daemon owns it; every other runtime uses HTTP(S). See [docs/network.md](docs/net
 
 ```bash
 python test_bus.py
-python -m unittest test_transport -v
+python -m unittest test_transport test_presentation -v
 node --test test_ui.cjs
 ```
 

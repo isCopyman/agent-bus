@@ -1416,6 +1416,7 @@ def test_remote_roundtrip(tmp):
         remote_env["BUS_URL"] = url
         remote_env["BUS_TOKEN_FILE"] = token_file
         remote_env["BUS_HUMAN_CREDENTIAL"] = os.path.join(tmp, "remote-human-credential")
+        remote_env["BUS_DOWNLOAD_DIR"] = os.path.join(tmp, "remote-downloads")
 
         def remote(*argv, expect=0):
             proc = subprocess.run([sys.executable, BUS, *map(str, argv)], env=remote_env,
@@ -1480,6 +1481,42 @@ def test_remote_roundtrip(tmp):
         check("remote full empty wait allows response transport without a false timeout",
               idle["ok"] and not idle["messages"]
               and time.monotonic() - idle_start < 3)
+
+        def remote_text(*argv, expect=0):
+            proc = subprocess.run([sys.executable, BUS, "recv", "--text",
+                                   "--session", "bbbbbb-remote", *map(str, argv)],
+                                  env=remote_env, capture_output=True, encoding="utf-8")
+            assert proc.returncode == expect, (proc.stdout, proc.stderr)
+            return proc.stdout
+
+        attachment = os.path.join(tmp, "readable-attachment.txt")
+        with open(attachment, "w", encoding="utf-8") as stream:
+            stream.write("中文 attachment")
+        direct = remote("send", "--to", "u2", "--session", "aaaaaa-remote", "--notify",
+                        "--body", "中文🙂\nDM second line", "--attach", attachment)
+        posted = remote("post", "--room", "remote-room", "--session", "aaaaaa-remote",
+                        "--body", "Room question", "--mention", "u2", "--ask")
+        readable = remote_text("--all")
+        dm_inbox_id = direct["sent"][0]["msgid"]
+        check("remote text recv keeps DM versus room reply IDs and downloaded attachment",
+              f"Optional reply: bus send --to u1 --reply-to {dm_inbox_id}" in readable
+              and f"bus post --room r1 --reply-to {posted['post']} --mention u1" in readable
+              and "中文🙂\nDM second line" in readable and "Attachment: " in readable
+              and os.path.isdir(remote_env["BUS_DOWNLOAD_DIR"])
+              and len(os.listdir(remote_env["BUS_DOWNLOAD_DIR"])) == 1)
+        with sqlite3.connect(db) as conn:
+            unread = conn.execute("SELECT COUNT(*) FROM inbox_items WHERE to_contact=2 "
+                                  "AND acked_at IS NULL").fetchone()[0]
+        conn.close()
+        check("remote text recv preserves automatic ACK semantics", unread == 0)
+        only_owed = remote_text("--wait", "--all", "--timeout", "1")
+        check("remote text wait distinguishes owed-only wake from timeout",
+              "Outstanding replies (1)" in only_owed and "Room question" in only_owed
+              and "timed out" not in only_owed and "New messages (0)" in only_owed)
+        remote("send", "--to", "u2", "--session", "aaaaaa-remote", "--notify",
+               "--body", "single-message output")
+        check("remote text supports single-message recv shape",
+              "single-message output" in remote_text())
     finally:
         server.terminate()
         try:

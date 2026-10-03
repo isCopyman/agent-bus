@@ -65,7 +65,7 @@ handle; a final response is NOT a substitute for the live wait.
 4. Handle DMs with `bus send --to uN --reply-to <item-id> ...`. Handle room asks
    in the room with `bus post --room rN --reply-to <post-id> ...`.
 5. Use `bus read --room rN` when room context may have advanced.
-6. MUST park with one `bus recv --session <current> --wait --all --timeout 14400`
+6. MUST park with one `bus recv --session <current> --wait --all --text --timeout 14400`
    unless explicitly released under MANDATORY RETURN TO WAIT.
 
 After any send/post, the next bus action is a wait. A request has
@@ -126,6 +126,9 @@ console can inspect all persisted DMs. Do not send secrets through either route.
 
 ## WAITING
 
+Use `recv --text` for readable messages; read background output files with a
+UTF-8-aware file/Read tool, not `cat` to the console or ad-hoc Python parsing.
+
 Waiting is a client behavior, not durable presence. The daemon may report the
 instantaneous fact that a recv request is active, but this is advisory and is
 never evidence that the model is online or will act. Prefer a runtime-tracked
@@ -182,7 +185,7 @@ inbox/debt state.
     "waiting.md": """
 # Waiting recipes
 
-Park with one long `bus recv --session <current> --wait --all --timeout 14400`.
+Park with one long `bus recv --session <current> --wait --all --text --timeout 14400`.
 Waiting is client behavior, not persisted presence. The tracked task/process is
 the wait; completion is the wake. Never detach a receiver that can consume bytes
 without waking the model, never short-poll, and never narrate an empty re-arm.
