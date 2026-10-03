@@ -322,13 +322,17 @@ function conversationButton(item) {
   button.type = "button";
   button.dataset.pair = item.contacts.join("|");
   const text = make("span", "contact-text");
-  (other ? [other] : [left, right]).forEach((id) => {
-    const line = make("span", "contact-line");
-    line.append(make("span", "label", nameOf(id)), addressNode(id));
-    text.append(line);
-    const summary = contactSummary(id);
-    if (summary) text.append(make("span", "contact-sub identity-sub", summary));
+  const line = make("span", "contact-line pair-label");
+  (other ? [other] : [left, right]).forEach((id, index) => {
+    if (index) line.append(make("span", "pair-separator", "↔"));
+    const part = make("span", "pair-person");
+    part.append(make("span", "label", nameOf(id)));
+    const duplicate = state.bootstrap.contacts.filter(c =>
+      c.name?.normalize("NFKC").toLowerCase() === nameOf(id).normalize("NFKC").toLowerCase()).length > 1;
+    if (other || duplicate) part.append(addressNode(id));
+    line.append(part);
   });
+  text.append(line);
   text.append(make("span", "contact-sub dm-preview", `${nameOf(item.last_from)} · ${item.last_from}：${snippet(item.last_preview, 40)}`));
   const avatar = other ? contactAvatar(other) : make("span", "pair-avatar");
   if (!other) [left, right].forEach((id) => avatar.append(contactAvatar(id)));
@@ -396,6 +400,7 @@ function scopeChanged() {
 }
 
 function chooseRoom(room) {
+  setNavigationOpen(false);
   state.peer = "";
   $("#room-filter").value = room;
   $("#contact-filter").value = "";
@@ -404,6 +409,7 @@ function chooseRoom(room) {
 }
 
 function chooseContact(contact) {
+  setNavigationOpen(false);
   state.peer = "";
   $("#contact-filter").value = contact;
   $("#room-filter").value = "";
@@ -412,6 +418,7 @@ function chooseContact(contact) {
 }
 
 function chooseConversation(pair) {
+  setNavigationOpen(false);
   const writer = state.bootstrap.writer?.contact;
   // The contact filter holds the other party, so the side card is about them.
   const [contact, peer] = pair[0] === writer ? [pair[1], pair[0]] : [pair[0], pair[1]];
@@ -423,6 +430,7 @@ function chooseConversation(pair) {
 }
 
 function chooseAll() {
+  setNavigationOpen(false);
   state.peer = "";
   $("#contact-filter").value = "";
   $("#room-filter").value = "";
@@ -1559,6 +1567,12 @@ async function postRoom(event) {
 
 /* ---------- lifecycle ---------- */
 
+function setNavigationOpen(open) {
+  $("#app").classList.toggle("nav-collapsed", !open);
+  $("#mobile-nav").setAttribute("aria-expanded", String(open));
+  $("#mobile-nav").textContent = open ? "收起" : "会话";
+}
+
 async function refreshAll(mode = "keep") {
   try {
     state.bootstrap = await api("/v1/ui/bootstrap");
@@ -1579,6 +1593,8 @@ async function logoutUi() {
 }
 
 function bindEvents() {
+  $("#mobile-nav").addEventListener("click", () =>
+    setNavigationOpen($("#mobile-nav").getAttribute("aria-expanded") !== "true"));
   $("#search-form").addEventListener("submit", (event) => { event.preventDefault(); $("#search-clear").classList.toggle("hidden", !searchQuery()); scopeChanged(); });
   $("#search-input").addEventListener("input", () => $("#search-clear").classList.toggle("hidden", !$("#search-input").value));
   $("#search-clear").addEventListener("click", () => { $("#search-input").value = ""; $("#search-clear").classList.add("hidden"); scopeChanged(); });

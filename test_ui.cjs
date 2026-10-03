@@ -44,8 +44,9 @@ test('same-name DM participants show separate stable addresses and session conte
   const h = harness(); h.run('renderConversations()');
   const row = h.node('#dm-list').children[0];
   assert.match(h.text(row), /opus-1 u2/); assert.match(h.text(row), /opus-1 u3/);
-  assert.match(h.text(row), /Claude · 评审会话/); assert.match(h.text(row), /Codex · 实现会话/);
+  assert.match(row.title, /Claude · 评审会话/); assert.match(row.title, /Codex · 实现会话/);
   assert.equal(row.children[0].children.length, 2);
+  assert.equal(row.children[1].children.length, 2);
 });
 
 test('identity colour survives rename; avatar shows harness and factual wait marker', () => {
