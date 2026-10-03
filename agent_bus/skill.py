@@ -41,8 +41,8 @@ stop instruction addressed to you.
 
 Before yielding control, check: explicit stop instruction received? If not,
 start or continue exactly one harness-appropriate wait. Saying "I am waiting"
-does not count. For Codex, keep the model turn open and await the same process
-handle; a final response is NOT a substitute for the live wait.
+does not count. Codex: park inside ONE exec per references/waiting.md; never
+re-issue write_stdin/wait from the model. A final response is NOT a live wait.
 
 ## BOOT (once per session)
 
