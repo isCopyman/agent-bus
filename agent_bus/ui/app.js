@@ -21,7 +21,7 @@ const state = {
   readSent: {},
   loadedScope: null,
   peer: "",
-  dmExpanded: false,
+  dmLimit: 12,
 };
 const DM_PREVIEW = 12;
 const INACTIVE_AFTER = 7 * 24 * 3600;
@@ -257,6 +257,16 @@ function contactButton(contact) {
 
 const nameOf = (id) => contactById(id)?.name || id;
 
+function contactSummary(id) {
+  const contact = contactById(id);
+  return [contact?.kind === "human" ? "人类" : HARNESS[contact?.harness] || contact?.harness,
+    contact?.title || contact?.cwd].filter(Boolean).join(" · ");
+}
+
+function pairLabel(pair) {
+  return pair.map((id) => `${nameOf(id)} · ${id}`).join(" ↔ ");
+}
+
 function conversationButton(item) {
   const writer = state.bootstrap.writer?.contact;
   const [left, right] = item.contacts;
@@ -266,28 +276,45 @@ function conversationButton(item) {
   button.type = "button";
   button.dataset.pair = item.contacts.join("|");
   const text = make("span", "contact-text");
-  const line = make("span", "contact-line");
-  if (other) line.append(make("span", "label", nameOf(other)), addressNode(other));
-  else line.append(make("span", "label", `${nameOf(left)} ↔ ${nameOf(right)}`));
-  text.append(line, make("span", "contact-sub", `${nameOf(item.last_from)}：${snippet(item.last_preview, 40)}`));
-  button.append(make("span", "avatar", other ? initials(nameOf(other)) : "↔"), text,
+  (other ? [other] : [left, right]).forEach((id) => {
+    const line = make("span", "contact-line");
+    line.append(make("span", "label", nameOf(id)), addressNode(id));
+    text.append(line);
+    const summary = contactSummary(id);
+    if (summary) text.append(make("span", "contact-sub identity-sub", summary));
+  });
+  text.append(make("span", "contact-sub dm-preview", `${nameOf(item.last_from)} · ${item.last_from}：${snippet(item.last_preview, 40)}`));
+  const avatar = make("span", other ? "avatar" : "pair-avatar");
+  avatar.setAttribute("aria-hidden", "true");
+  if (other) avatar.textContent = initials(nameOf(other));
+  else [left, right].forEach((id) => avatar.append(make("span", "avatar", initials(nameOf(id)))));
+  button.append(avatar, text,
     make("span", "nav-meta", formatTime(item.last_at, "relative")));
-  button.title = `${item.contacts.map((id) => `${nameOf(id)} ${id}`).join(" ↔ ")} · ${item.message_count} 条私聊`;
+  button.title = `${pairLabel(item.contacts)}\n${item.contacts.map(contactSummary).filter(Boolean).join("\n")}\n${item.message_count} 条私聊 · 最近 ${formatTime(item.last_at, "full")}`;
   button.addEventListener("click", () => chooseConversation(item.contacts));
   return button;
 }
 
 function renderConversations() {
   const items = state.bootstrap.conversations || [];
+  const query = $("#dm-search").value.trim().toLocaleLowerCase();
+  const filtered = items.filter((item) => !query || item.contacts.some((id) =>
+    [id, nameOf(id), contactSummary(id)].join(" ").toLocaleLowerCase().includes(query)));
   $("#dm-count").textContent = String(items.length);
   const pair = currentPair();
   // The open conversation stays listed even when it is beyond the preview.
-  const shown = state.dmExpanded ? items : items.filter((item, index) => index < DM_PREVIEW
+  const shown = filtered.filter((item, index) => index < state.dmLimit
     || (pair && pair.every((id) => item.contacts.includes(id))));
   $("#dm-list").replaceChildren(...shown.map(conversationButton));
+  const status = $("#dm-status");
+  status.textContent = !items.length ? "还没有私聊记录。群里的 @ 仍留在群聊中。"
+    : !filtered.length ? "没有匹配的私聊，试试名字、uN 或会话标题。"
+      : `显示 ${shown.length} / ${filtered.length} 个私聊 · 按最近消息排序`;
+  status.title = "此列表展示已保存的私聊。时间是最近消息时间，不表示未读或在线。";
   const more = $("#dm-more");
-  more.classList.toggle("hidden", items.length <= DM_PREVIEW);
-  more.textContent = state.dmExpanded ? "收起" : `显示全部 ${items.length} 个私聊`;
+  more.classList.toggle("hidden", shown.length >= filtered.length);
+  more.textContent = `再显示 ${Math.min(DM_PREVIEW, filtered.length - shown.length)} 个`;
+  $("#dm-less").classList.toggle("hidden", state.dmLimit <= DM_PREVIEW);
 }
 
 function fillSelect(select, placeholder, options) {
@@ -316,6 +343,7 @@ function scopeChanged() {
   state.loadedScope = null;
   closeDrawer();
   state.sideOpen = false;
+  renderConversations();
   updateActiveNavigation();
   updateFilterCount();
   renderScope();
@@ -354,6 +382,7 @@ function chooseAll() {
   state.peer = "";
   $("#contact-filter").value = "";
   $("#room-filter").value = "";
+  $("#kind-filter").value = "all";
   scopeChanged();
 }
 
@@ -374,7 +403,7 @@ function renderScope() {
   const sub = $("#scope-sub");
   title.replaceChildren();
   sub.replaceChildren();
-  const where = room ? `# ${room.name}` : contact ? contact.name : "";
+  const where = room ? `# ${room.name}` : currentPair() ? pairLabel(currentPair()) : contact ? `${contact.name} · ${contact.contact} 的全部消息` : "";
   if (query) {
     title.textContent = `搜索“${query}”`;
     sub.textContent = where ? `范围：${where}${room && contact ? ` · 只看 ${contact.name}` : ""}` : "范围：全部群聊和私聊";
@@ -385,15 +414,15 @@ function renderScope() {
     sub.append(addressNode(room.room), make("span", "", ` · ${members} 位成员 · ${room.post_count} 条消息${contact ? ` · 只看 ${contact.name}` : ""}`));
   } else if (currentPair()) {
     const [left, right] = currentPair();
-    title.append(make("span", "", nameOf(left)), make("span", "scope-hash", "↔"), make("span", "", nameOf(right)));
+    title.append(make("span", "", nameOf(left)), addressNode(left), make("span", "scope-hash", "↔"), make("span", "", nameOf(right)), addressNode(right));
     sub.append(addressNode(left), make("span", "", " ↔ "), addressNode(right), make("span", "", " · 只有这两人之间的私聊"));
   } else if (contact) {
-    title.append(make("span", "", contact.name));
+    title.append(make("span", "", `${contact.name} 的全部消息`));
     const harness = harnessBadge(contact);
     if (harness) title.append(harness);
     sub.append(addressNode(contact.contact));
     const detail = [contact.title, contact.cwd].filter(Boolean).join(" · ");
-    sub.append(make("span", "", ` · ${contact.name} 参与的所有群消息和私聊${detail ? ` · ${detail}` : ""}`));
+    sub.append(make("span", "", ` · 汇总 TA 的群发言及收发的私聊；不是与 TA 的单独私聊${detail ? ` · ${detail}` : ""}`));
   } else {
     title.textContent = "全部消息";
     sub.textContent = `${state.bootstrap.rooms.length} 个群聊和所有私聊，按时间排列`;
@@ -528,6 +557,10 @@ function renderContactCard(panel, contact) {
   const wait = waitLine(contact);
   if (wait) card.append(wait);
   panel.append(card);
+  const activity = make("button", "quiet-button small", "查看 TA 的全部消息（含群发言）");
+  activity.type = "button";
+  activity.addEventListener("click", () => chooseContact(contact.contact));
+  panel.append(activity);
   const rooms = state.bootstrap.rooms.filter((room) => room.members.some((m) => m.contact === contact.contact && !m.left));
   if (rooms.length) {
     const section = make("div", "side-section");
@@ -1513,7 +1546,17 @@ function bindEvents() {
     });
   });
   $("#dm-more").addEventListener("click", () => {
-    state.dmExpanded = !state.dmExpanded;
+    state.dmLimit += DM_PREVIEW;
+    renderConversations();
+    updateActiveNavigation();
+  });
+  $("#dm-less").addEventListener("click", () => {
+    state.dmLimit = DM_PREVIEW;
+    renderConversations();
+    updateActiveNavigation();
+  });
+  $("#dm-search").addEventListener("input", () => {
+    state.dmLimit = DM_PREVIEW;
     renderConversations();
     updateActiveNavigation();
   });

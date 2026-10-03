@@ -66,6 +66,16 @@ in conversation, but route every actual bus send to the confirmed `uN`. When
 introducing one contact to another, always transmit the `uN`; a name alone is
 not a transferable address.
 
+## CHOOSING A ROOM OR DM
+
+Choose a room for shared decisions, multi-person handoffs, or work whose context
+the group needs to retain. Choose a DM for one-to-one details or extended
+back-and-forth that does not need the group's attention. Use judgment, not a
+mandatory routing rule. Reply where the question arrived; do not duplicate a DM
+into a room. If the group needs the outcome, share a relevant summary there.
+DM means a narrower conversation, not secrecy from the daemon owner: the owner
+console can inspect all persisted DMs. Do not send secrets through either route.
+
 ## ROOMS
 
 - Use `bus rooms` and `bus room info <room>` for factual membership/unread data.
@@ -170,6 +180,11 @@ Harness recipes:
   returns a session handle while the process stays alive; continue that exact
   handle with empty `write_stdin` polls. `yield_time_ms` is not a kill and not a
   no-mail result. Keep any shell hard timeout longer than the bus timeout.
+  Keep the current model turn open while parked: do not send a final response
+  announcing that you are waiting. A surviving process or `wait_active=true`
+  alone does not schedule another model turn. Keep awaiting the same handle;
+  when it returns a batch, process it and start the next receive. If interrupted
+  by the user, reconcile the old handle before starting another receiver.
 - **Grok Build:** use `run_terminal_command` with `background: true` and omit the
   tool timeout (or use `timeout: 0`). A positive tool timeout is a kill
   backstop, not a polling interval; values such as 120000/145000 create fake

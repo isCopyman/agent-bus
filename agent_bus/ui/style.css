@@ -105,6 +105,16 @@ button:disabled { cursor: not-allowed; }
 .contact-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: 12px; font-weight: 400; }
 .contact-item.retired { opacity: .62; }
 .nav-more { display: block; margin: 4px 10px 0; }
+.nav-search { width: calc(100% - 20px); margin: 0 10px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); font-size: 12px; }
+.nav-status { margin: 6px 10px; color: var(--ink-3); font-size: 11.5px; line-height: 1.5; }
+.conversation-item { align-items: flex-start; padding-top: 9px; padding-bottom: 9px; }
+.conversation-item .addr { flex-shrink: 0; }
+.conversation-item .nav-meta { font-size: 10.5px; padding-top: 2px; }
+.conversation-item .identity-sub { font-size: 11px; margin-bottom: 3px; }
+.dm-preview { margin-top: 3px; }
+.pair-avatar { position: relative; width: 32px; height: 40px; flex: 0 0 32px; }
+.pair-avatar .avatar { position: absolute; width: 23px; height: 23px; font-size: 9px; border: 2px solid var(--panel); }
+.pair-avatar .avatar:last-child { right: 0; bottom: 0; background: var(--accent-soft); color: var(--accent-ink); }
 .directory { margin-top: 18px; }
 .directory.inner { margin: 8px 0 0; }
 .directory > summary { cursor: pointer; list-style: none; border-radius: 6px; padding-top: 4px; }
