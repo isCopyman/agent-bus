@@ -985,6 +985,32 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
             return
         self._json(404, {"ok": False, "error": "not-found"})
 
+    def _hook_peek(self):
+        """Small authenticated query handled directly, without a command child."""
+        from .db import connect_readonly
+        from .hook_notify import peek
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 8192:
+                raise ValueError("invalid hook request size")
+            request = self._read_json()
+            if not isinstance(request, dict) or request.get("client_protocol") != PROTOCOL_VERSION:
+                raise ValueError("invalid hook protocol")
+            conn = connect_readonly(self.server.db_path, timeout=0.1)
+            try:
+                deadline = time.monotonic() + 0.25
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                conn.execute("BEGIN")
+                waiting = {int(contact) for contact, state in self.server.presence_snapshot().items()
+                           if state.get("wait_active")}
+                result = peek(conn, request, waiting=waiting)
+            finally:
+                conn.close()
+            self._json(200, result, {"Cache-Control": "no-store"})
+        except Exception:
+            # No echo of the credential, request payload, or database paths.
+            self._json(200, {"ok": False, "protocol": PROTOCOL_VERSION}, {"Cache-Control": "no-store"})
+
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         if path.startswith("/v1/ui/") and not self._ui_host_allowed():
@@ -1061,6 +1087,9 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                 self._ui_mark_read(session)
             return
         if not self._authorized():
+            return
+        if path == "/v1/hooks/peek":
+            self._hook_peek()
             return
         if path != "/v1/command":
             self._json(404, {"ok": False, "error": "not-found"})

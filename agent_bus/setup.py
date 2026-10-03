@@ -58,26 +58,36 @@ def _write_json(path, obj):
         stream.write("\n")
 
 
-def _merge_hook(entries, command):
+def _merge_hook(entries, command, *, timeout=15):
     entries = entries or []
     result = []
     found = False
     changed = False
-    desired = {"hooks": [{"type": "command", "command": command, "timeout": 15}]}
+    desired = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
     for entry in entries:
-        if command not in json.dumps(entry, ensure_ascii=False):
+        owned = [hook for hook in entry.get("hooks", [])
+                 if isinstance(hook, dict) and isinstance(hook.get("command"), str)
+                 and (hook["command"] == command or hook["command"].startswith(command + " "))] if isinstance(entry, dict) else []
+        if not owned:
             result.append(entry)
             continue
+        others = [hook for hook in entry.get("hooks", []) if hook not in owned]
         if found:
+            if others:
+                result.append({**entry, "hooks": others})
             changed = True
             continue
         found = True
         commands = [hook.get("command") for hook in entry.get("hooks", [])
                     if isinstance(hook, dict)] if isinstance(entry, dict) else []
         if commands == [command]:
-            result.append(entry)
+            updated = {**entry, "hooks": [{**entry["hooks"][0], "timeout": timeout}]}
+            result.append(updated)
+            changed = changed or updated != entry
         else:
-            result.append(desired)
+            result.append({**entry, **desired})
+            if others:
+                result.append({**entry, "hooks": others})
             changed = True
     if not found:
         result.append(desired)
@@ -108,12 +118,13 @@ def cmd_setup_hooks(args):
         hooks = config.setdefault("hooks", {})
         changed = False
         for event, command in CLAUDE_HOOK.items():
-            hooks[event], event_changed = _merge_hook(hooks.get(event), command)
+            hooks[event], event_changed = _merge_hook(
+                hooks.get(event), command, timeout=2 if event in ("PostToolUse", "UserPromptSubmit") else 15)
             changed = changed or event_changed
         _write_json(path, config)
         result = {"path": path, "added": changed}
         if vendor == "codex":
-            result["note"] = "trust once via /hooks inside Codex"
+            result["note"] = "review and trust new or changed hooks via /hooks inside Codex; installation does not grant trust"
         results[vendor] = result
     return {"ok": True, "scope": scope, "hooks": results, "runner": runner,
             "note": "hooks resolve contacts from the current session; no room is hard-coded"}

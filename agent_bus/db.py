@@ -26,10 +26,10 @@ def resolve_db(arg, *, create_parent=True):
     return path
 
 
-def connect_readonly(path):
+def connect_readonly(path, *, timeout=5.0):
     """Open an existing schema without creating, repairing, or migrating it."""
     try:
-        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
     except sqlite3.OperationalError as exc:
         raise SchemaError("history-db-unavailable", "cannot open existing history database") from exc
     conn.row_factory = sqlite3.Row

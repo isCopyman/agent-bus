@@ -240,7 +240,7 @@ Run `bus COMMAND --help` for command-specific options.""")
     setup.add_argument("--scope", choices=["project", "global"])
     setup.add_argument("--skill-path", action="append", default=[])
     hook = sub.add_parser("hook-context", parents=[common])
-    hook.add_argument("--event", required=True, choices=["session-start", "stop"])
+    hook.add_argument("--event", required=True, choices=["session-start", "stop", "tool", "prompt"])
     sub.add_parser("doctor", parents=[common])
     ui = sub.add_parser(
         "ui", parents=[common],
@@ -296,6 +296,9 @@ def main():
     transport.configure_stdio_utf8()
     raw_argv = sys.argv[1:]
     args = build_parser().parse_args(raw_argv)
+    if args.cmd == "hook-context" and args.event in ("tool", "prompt"):
+        from .hook_notify import run_notify_hook
+        raise SystemExit(run_notify_hook(args))
     if args.cmd == "read":
         migration = read_history_migration(args)
         if migration:

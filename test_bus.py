@@ -898,7 +898,8 @@ def test_hooks_setup_and_gc(tmp):
     unknown = subprocess.run([sys.executable, BUS, "hook-context", "--event", "session-start"],
                              input=json.dumps({"session_id": "zzzzzz-new"}), env=env,
                              capture_output=True, text=True)
-    check("unknown SessionStart only hints whoami", "not enrolled" in unknown.stdout)
+    check("unknown SessionStart is silent and never prints credentials",
+          unknown.returncode == 0 and unknown.stdout == "" and unknown.stderr == "")
     skills_root = os.path.join(tmp, "skills")
     setup = run(db, "setup", "--scope", "project", "--skill-path", skills_root)
     skill_file = setup["installed"][0]

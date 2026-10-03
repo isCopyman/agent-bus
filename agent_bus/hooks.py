@@ -11,6 +11,8 @@ from .inbox import _owed_rows
 CLAUDE_HOOK = {
     "SessionStart": "bus hook-context --event session-start",
     "Stop": "bus hook-context --event stop",
+    "PostToolUse": "bus hook-context --event tool",
+    "UserPromptSubmit": "bus hook-context --event prompt",
 }
 
 
@@ -36,9 +38,6 @@ def cmd_hook_context(conn, args):
             conn.commit()
     if args.event == "session-start":
         if actor is None:
-            hint = f" --session {supplied}" if supplied else " --session <current-id>"
-            print("[agent-bus] This session is not enrolled. If collaboration is needed, "
-                  f"run `bus whoami{hint}`; hooks never auto-enrol contacts.")
             return 0
         pending = conn.execute(
             "SELECT COUNT(*) FROM inbox_items WHERE to_contact=? AND acked_at IS NULL "

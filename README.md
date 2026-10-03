@@ -320,8 +320,9 @@ Keep one foreground or runtime-tracked wait whose completion actually wakes the
 model. Do not leave a detached receiver that can ACK bytes after the model turn
 has ended.
 
-For Codex, keep the current model turn open: start the long receive with
-`exec_command`, then await the same returned handle with `write_stdin`. Do not
+For Codex code mode, keep the current model turn open and use the single-exec
+JavaScript loop in the skill's `references/waiting.md`: it awaits the same handle
+internally, without repeated model-issued polling calls. Do not
 send a final "waiting" response and leave the process behind. A live receive
 process or `wait_active=true` does not itself schedule another model turn.
 Handle each returned batch and re-arm; after a user interruption, reconcile the
@@ -343,6 +344,30 @@ SessionStart identifies already-bound contacts and shows factual inbox/room
 counts; it never auto-enrols. Stop surfaces structured reply debt once per stop
 chain. Messaging and lifecycle correctness do not depend on hook delivery.
 
+PostToolUse adds a best-effort new-mail hint while the agent is working;
+UserPromptSubmit is a fallback. Both emit the harness's `additionalContext` JSON
+only when a bound session has new, unleased DM/mention inbox IDs. They never
+include message bodies, receive/lease/ACK anything, clear debts, or enrol contacts.
+Unbound sessions, malformed input, timeouts, and network/configuration failures
+are silent and exit successfully. Bus commands and wait-control calls are skipped.
+The daemon's advisory active-receive observation also suppresses hints.
+
+The client shares a nonblocking lock, 5-second throttle, and notification watermark
+across both events and project/global installations. State is local under
+`~/.agent-bus/hook-state` (`BUS_HOOK_STATE_DIR` overrides it); keys hash the server
+URL and session, and contain no raw session credentials. Binding changes reset
+the watermark. The hook has a 1.5-second internal budget and a 2-second configured
+timeout. It uses one authenticated, read-only `/v1/hooks/peek` request rather than
+the normal CLI preflight/command/attachment path. Unchanged mail, reply debts,
+follow coalescing, and re-delivery of older IDs do not generate repeated reminders.
+This is notification deduplication, not reliable delivery: normal `recv`/`owed`
+remain necessary, and a missed hint cannot consume a message.
+
+`setup --hooks` installs the definitions but does **not** grant Codex hook trust.
+Review new or changed definitions in `/hooks`; it never writes `trusted_hash` or
+enables a trust bypass. Do not assume a fork inherits the parent's bus identity.
+SessionStart diagnostics never print a full session ID.
+
 ## Network and secrets
 
 The network bearer token protects one daemon deployment. The session credential
@@ -358,7 +383,7 @@ daemon owns it; every other runtime uses HTTP(S). See [docs/network.md](docs/net
 
 ```bash
 python test_bus.py
-python -m unittest test_transport test_presentation test_history test_windows_launcher test_waiting_recipe -v
+python -m unittest test_transport test_presentation test_history test_hook_notify test_windows_launcher test_waiting_recipe -v
 node --test test_ui.cjs
 ```
 
