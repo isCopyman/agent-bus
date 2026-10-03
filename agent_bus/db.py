@@ -3,6 +3,7 @@
 import os
 import sqlite3
 import re
+import time
 import unicodedata
 
 SCHEMA_VERSION = 6
@@ -42,6 +43,7 @@ def _init_schema(conn):
             "upgrade agent-bus before opening this database",
         )
     if ver == SCHEMA_VERSION:
+        _repair_schema6_rooms(conn)
         return
     if ver == 4:
         _migrate_v4_to_v5(conn)
@@ -198,6 +200,75 @@ def _init_schema(conn):
     )
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+def _room_name_index_state(conn):
+    desired = False
+    inline_unique = False
+    for row in conn.execute("PRAGMA index_list(rooms)"):
+        columns = [item["name"] for item in conn.execute(
+            f"PRAGMA index_info({row['name']!r})"
+        )]
+        if columns != ["name_key"] or not row["unique"]:
+            continue
+        if row["name"] == "active_room_name" and row["partial"]:
+            desired = True
+        if row["origin"] == "u":
+            inline_unique = True
+    return desired, inline_unique
+
+
+def _repair_schema6_rooms(conn):
+    """Repair schema-6 databases produced by the pre-release v5 migration."""
+    desired, inline_unique = _room_name_index_state(conn)
+    if desired and not inline_unique:
+        return
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        desired, inline_unique = _room_name_index_state(conn)
+        if desired and not inline_unique:
+            conn.commit()
+            return
+        conn.execute(
+            "CREATE TABLE rooms_repair (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "name TEXT NOT NULL,name_key TEXT NOT NULL,"
+            "created_by INTEGER NOT NULL REFERENCES contacts(id),"
+            "created REAL NOT NULL,archived_at REAL)"
+        )
+        conn.execute(
+            "INSERT INTO rooms_repair(id,name,name_key,created_by,created,archived_at) "
+            "SELECT id,name,name_key,created_by,created,archived_at FROM rooms"
+        )
+        conn.execute("DROP TABLE rooms")
+        conn.execute("ALTER TABLE rooms_repair RENAME TO rooms")
+        conn.execute(
+            "CREATE UNIQUE INDEX active_room_name "
+            "ON rooms(name_key) WHERE archived_at IS NULL"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS migration_reports ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,"
+            "kind TEXT NOT NULL,detail TEXT NOT NULL,created REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO migration_reports(version,kind,detail,created) VALUES(6,?,?,?)",
+            ("rooms-active-name-repair",
+             "replaced pre-release global room-name uniqueness with the active-room index",
+             time.time()),
+        )
+        broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if broken:
+            raise sqlite3.IntegrityError(
+                f"foreign key check failed during schema 6 room repair: {broken}"
+            )
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
 
 
 def _normalized_key(value):

@@ -274,6 +274,14 @@ mapped message IDs and delivery facts, resets unACKed leases to pending, and
 advances SQLite sequences. Unmapped rows are skipped and reported. Client and
 daemon protocol versions must match.
 
+Some pre-release schema-5 builds stamped databases that later reached version
+6 while retaining a global `rooms.name_key UNIQUE` constraint. Schema-6 open
+therefore performs one idempotent shape repair when that constraint is present
+or `active_room_name` is missing: it rebuilds `rooms`, restores the partial
+unique index over unarchived rooms, checks foreign keys, and records
+`rooms-active-name-repair` in `migration_reports` without changing the schema
+version.
+
 The canonical interface is contact- and room-based, but a deprecated
 compatibility layer keeps already-running sessions usable: old `--project`
 selects a same-named room for alias resolution, old `--as/--from` values are

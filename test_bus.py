@@ -859,6 +859,49 @@ def test_schema6_in_place_migration(tmp):
     finally:
         conn.close()
 
+    repair_db = fresh(tmp, "schema6-pre-release-rooms")
+    enroll(repair_db, "repair-owner-session", "owner")
+    run(repair_db, "room", "create", "reusable", "--session", "repair")
+    run(repair_db, "room", "archive", "reusable", "--session", "repair")
+    raw = sqlite3.connect(repair_db)
+    raw.execute("PRAGMA foreign_keys=OFF")
+    raw.executescript(
+        "BEGIN IMMEDIATE;"
+        "CREATE TABLE rooms_wip (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "name TEXT NOT NULL,name_key TEXT NOT NULL UNIQUE,"
+        "created_by INTEGER NOT NULL REFERENCES contacts(id),"
+        "created REAL NOT NULL,archived_at REAL);"
+        "INSERT INTO rooms_wip SELECT * FROM rooms;"
+        "DROP TABLE rooms;"
+        "ALTER TABLE rooms_wip RENAME TO rooms;"
+        "COMMIT;"
+    )
+    raw.close()
+    repaired = connect(repair_db)
+    try:
+        indexes = repaired.execute("PRAGMA index_list(rooms)").fetchall()
+        reports = repaired.execute(
+            "SELECT kind FROM migration_reports WHERE kind='rooms-active-name-repair'"
+        ).fetchall()
+        broken = repaired.execute("PRAGMA foreign_key_check").fetchall()
+    finally:
+        repaired.close()
+    repaired_again = connect(repair_db)
+    try:
+        report_count = repaired_again.execute(
+            "SELECT COUNT(*) FROM migration_reports "
+            "WHERE kind='rooms-active-name-repair'"
+        ).fetchone()[0]
+    finally:
+        repaired_again.close()
+    replacement = run(repair_db, "room", "create", "reusable", "--session", "repair")
+    check("schema 6 repairs pre-release global room-name uniqueness idempotently",
+          any(row["name"] == "active_room_name" and row["unique"] and row["partial"]
+              for row in indexes)
+          and not any(row["origin"] == "u" for row in indexes)
+          and len(reports) == report_count == 1 and not broken
+          and replacement["room"] == "r2")
+
 
 def test_legacy_import_and_schema_guards(tmp):
     source = fresh(tmp, "schema3")
