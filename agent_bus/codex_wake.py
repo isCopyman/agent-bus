@@ -1,8 +1,8 @@
-"""Best-effort idle Codex hints, independent of reliable inbox delivery.
+"""Shared bounded Codex reminders, independent of reliable inbox delivery.
 
-The daemon alone dispatches. A small sidecar stores preferences and attempts,
-never credentials or message bodies. Reserve before queueing: a crash may lose
-a hint, but cannot repeat that batch on restart. recv remains authoritative.
+Hook requests and the daemon share a durable three-step budget. The sidecar
+contains no credentials or bodies. Reserve before delivery so uncertain results
+cannot spend the same step twice. recv remains authoritative.
 """
 import os
 import platform
@@ -15,10 +15,12 @@ import uuid
 from pathlib import Path
 
 from .db import connect_readonly
-from .hook_notify import _message
+from .hook_notify import inbox_summary
 
-MIN_AGE = 180.0
-COOLDOWN = 600.0
+MIN_AGE = 300.0
+REMINDER_INTERVAL = 600.0
+MAX_REMINDERS = 3
+HOOK_ACTIVE_WINDOW = 120.0
 QUEUE_TIMEOUT = 10.0
 SCAN_INTERVAL = 30.0
 WAIT_GRACE = 5.0
@@ -28,39 +30,151 @@ def state_path(db_path):
     return os.path.abspath(db_path) + ".codex-wake.sqlite3"
 
 
-def open_state(db_path):
-    conn = sqlite3.connect(state_path(db_path), timeout=1.0)
+def open_state(db_path, *, timeout=1.0):
+    conn = sqlite3.connect(state_path(db_path), timeout=timeout)
     conn.row_factory = sqlite3.Row
-    conn.executescript("""
+    try:
+        _init_state(conn)
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def _init_state(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    existing = conn.execute("SELECT 1 FROM sqlite_master WHERE name='reminders' AND type='table'").fetchone()
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS preferences (
-            contact_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS attempts (
-            contact_id INTEGER PRIMARY KEY, binding_id INTEGER NOT NULL,
-            watermark INTEGER NOT NULL, attempted_at REAL NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
-            queued INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL);
+            contact_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL)
     """)
-    return conn
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS reminders (
+            contact_id INTEGER PRIMARY KEY, binding_id INTEGER NOT NULL,
+            step INTEGER NOT NULL DEFAULT 0, reminded_at REAL,
+            hook_seen_at REAL, extra_hook_at REAL, channel TEXT, result TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+            queued INTEGER NOT NULL DEFAULT 0)
+    """)
+    if "extra_hook_at" not in {row[1] for row in conn.execute("PRAGMA table_info(reminders)")}:
+        conn.execute("ALTER TABLE reminders ADD COLUMN extra_hook_at REAL")
+    if not existing and conn.execute("SELECT 1 FROM sqlite_master WHERE name='attempts' AND type='table'").fetchone():
+        # Retain old rows for audit, but never consult the old watermark/cooldown.
+        # A possibly delivered legacy wake counts as step 1 instead of duplicating it.
+        conn.execute("INSERT INTO reminders(contact_id,binding_id,step,reminded_at,channel,result,attempts,failures,queued) "
+                     "SELECT contact_id,binding_id,CASE WHEN result IN ('queued','reserved','timeout') THEN 1 ELSE 0 END,"
+                     "CASE WHEN result IN ('queued','reserved','timeout') THEN attempted_at END,"
+                     "'queue',result,attempts,failures,queued FROM attempts")
+    conn.commit()
 
 
-def waiting_for_response(conn, contact, binding, attempt):
-    """A successful or uncertain queue attempt needs subsequent bus activity.
+def activity_at(conn, contact):
+    row = conn.execute("SELECT last_seen FROM contacts WHERE id=?", (contact,)).fetchone()
+    delivery = conn.execute("SELECT MAX(claimed_at),MAX(acked_at) FROM inbox_items WHERE to_contact=?",
+                            (contact,)).fetchone()
+    return max(row[0] if row else 0, delivery[0] or 0, delivery[1] or 0)
 
-    last_activity_at is the public name for contacts.last_seen. Status/peek are
-    deliberately read-only and cannot themselves release this gate.
-    """
-    if (attempt is None or attempt["binding_id"] != binding
-            or attempt["result"] not in ("queued", "reserved", "timeout")):
-        return False
-    since = attempt["attempted_at"]
-    activity = conn.execute("SELECT 1 FROM contacts WHERE id=? AND last_seen>?",
-                            (contact, since)).fetchone()
-    if activity:
-        return False
-    received = conn.execute("SELECT 1 FROM inbox_items WHERE to_contact=? "
-                            "AND (acked_at>? OR claimed_at>?) LIMIT 1",
-                            (contact, since, since)).fetchone()
-    return received is None
+
+def pending_batch(conn, contact, now):
+    where = ("to_contact=? AND kind IN ('dm','mention') AND acked_at IS NULL "
+             "AND abandoned_at IS NULL AND (lease_until IS NULL OR lease_until<=?)")
+    params = (contact, now)
+    row = conn.execute("SELECT COUNT(*) n,MIN(created) oldest FROM inbox_items WHERE " + where, params).fetchone()
+    return {"count": row["n"], "oldest": row["oldest"], "samples": [dict(r) for r in conn.execute(
+        "SELECT kind,from_contact,room_id FROM inbox_items WHERE " + where + " ORDER BY id DESC LIMIT 3", params)]}
+
+
+def reminder_view(conn, actor, saved, now):
+    contact, binding = actor["contact_id"], actor["binding_id"]
+    state = dict(saved) if saved and saved["binding_id"] == binding else {
+        "contact_id": contact, "binding_id": binding, "step": 0, "reminded_at": None,
+        "hook_seen_at": None, "extra_hook_at": None, "channel": None, "result": None,
+        "attempts": 0, "failures": 0, "queued": 0}
+    activity = activity_at(conn, contact)
+    last_hint = max(state["reminded_at"] or 0, state["extra_hook_at"] or 0)
+    if last_hint and activity > last_hint:
+        state.update(step=0, reminded_at=None, extra_hook_at=None, channel=None, result=None)
+    batch = pending_batch(conn, contact, now)
+    next_at = None
+    stopped = state["step"] >= MAX_REMINDERS
+    if batch["count"] and not stopped:
+        next_at = (state["reminded_at"] + REMINDER_INTERVAL if state["step"] else
+                   max(batch["oldest"], activity, actor["bound_at"]) + MIN_AGE)
+    return state, batch, next_at, stopped
+
+
+def waiting(server, contact, now):
+    fact = server.presence_snapshot().get(str(contact), {})
+    ended = fact.get("last_wait_ended_at")
+    return fact.get("wait_active") or (ended is not None and now - ended < WAIT_GRACE)
+
+
+def claim_reminder(server, conn, state_db, actor, now, channel):
+    """One shared sidecar transaction selects exactly one channel for a step."""
+    contact = actor["contact_id"]
+    state_db.execute("BEGIN IMMEDIATE")
+    try:
+        old = state_db.execute("SELECT * FROM reminders WHERE contact_id=?", (contact,)).fetchone()
+        state, batch, next_at, stopped = reminder_view(conn, actor, old, now)
+        if channel == "hook":
+            state["hook_seen_at"] = now
+        pref = state_db.execute("SELECT enabled FROM preferences WHERE contact_id=?", (contact,)).fetchone()
+        recent_hook = state["hook_seen_at"] is not None and now - state["hook_seen_at"] < HOOK_ACTIVE_WINDOW
+        allowed = (not stopped and next_at is not None and now >= next_at
+                   and (not pref or pref[0]) and not waiting(server, contact, now)
+                   and getattr(server, "codex_wake_enabled", False)
+                   and (channel == "hook" or not recent_hook))
+        extra_hook = allowed and channel == "hook" and state["step"] == MAX_REMINDERS - 1
+        if extra_hook:
+            allowed = state["extra_hook_at"] is None or now - state["extra_hook_at"] >= REMINDER_INTERVAL
+        if allowed and extra_hook:
+            state.update(extra_hook_at=now, channel="hook", result="reserved")
+        elif allowed:
+            state.update(step=state["step"] + 1, reminded_at=now, channel=channel,
+                         result="reserved", attempts=state["attempts"] + 1)
+        state_db.execute("INSERT OR REPLACE INTO reminders "
+                         "(contact_id,binding_id,step,reminded_at,hook_seen_at,extra_hook_at,channel,result,attempts,failures,queued) "
+                         "VALUES(:contact_id,:binding_id,:step,:reminded_at,:hook_seen_at,:extra_hook_at,:channel,:result,:attempts,:failures,:queued)", state)
+        state_db.commit()
+        return {"contact": contact, "binding": actor["binding_id"], "at": now,
+                "step": state["step"], "batch": batch, "extra_hook": extra_hook} if allowed else None
+    except Exception:
+        state_db.rollback()
+        raise
+
+
+def finish_reminder(state, ticket, outcome):
+    timestamp = "extra_hook_at" if ticket["extra_hook"] else "reminded_at"
+    state.execute("UPDATE reminders SET result=?,failures=failures+?,queued=queued+? "
+                  f"WHERE contact_id=? AND binding_id=? AND {timestamp}=? AND step=?",
+                  (outcome, int(outcome not in ("queued", "hook-returned", "suppressed")),
+                   int(outcome == "queued"), ticket["contact"], ticket["binding"], ticket["at"], ticket["step"]))
+    state.commit()
+
+
+def hook_reminder(server, request, now=None):
+    """Record hook activity and share scheduled steps; the main DB stays read-only."""
+    if not getattr(server, "codex_wake_enabled", False):
+        return None
+    now = time.time() if now is None else now
+    conn = connect_readonly(server.db_path, timeout=.1)
+    state = None
+    try:
+        actor = conn.execute("SELECT b.id binding_id,b.contact_id,b.bound_at FROM contact_bindings b "
+                             "JOIN contacts c ON c.id=b.contact_id WHERE b.credential=? AND b.released_at IS NULL "
+                             "AND c.retired_at IS NULL AND c.harness='codex' AND c.kind='agent'",
+                             (request.get("session"),)).fetchone()
+        if actor is None:
+            return None
+        state = open_state(server.db_path, timeout=.1)
+        ticket = claim_reminder(server, conn, state, actor, now, "hook")
+        if ticket:
+            finish_reminder(state, ticket, "hook-returned")
+            return ticket["batch"]
+    finally:
+        if state:
+            state.close()
+        conn.close()
 
 
 def cmd_preference(conn, args):
@@ -78,16 +192,16 @@ def cmd_preference(conn, args):
             state.commit()
         row = state.execute("SELECT enabled FROM preferences WHERE contact_id=?",
                             (actor["contact_id"],)).fetchone()
-        attempt = state.execute("SELECT binding_id,watermark,attempted_at,attempts,failures,queued,result "
-                                "FROM attempts WHERE contact_id=?", (actor["contact_id"],)).fetchone()
-        pending = waiting_for_response(conn, actor["contact_id"], actor["binding_id"], attempt)
-        public_attempt = dict(attempt) if attempt else None
-        if public_attempt:
-            public_attempt.pop("binding_id")
+        saved = state.execute("SELECT * FROM reminders WHERE contact_id=?", (actor["contact_id"],)).fetchone()
+        view, batch, next_at, stopped = reminder_view(conn, actor, saved, time.time())
         return {"ok": True, "contact": f"u{actor['contact_id']}",
                 "codex_wake_enabled": bool(row[0]) if row else True,
-                "waiting_for_response": pending,
-                "last_attempt": public_attempt,
+                "reminder_step": view["step"], "max_reminders": MAX_REMINDERS,
+                "next_reminder_at": next_at, "stopped": stopped, "last_channel": view["channel"],
+                "third_waiting_for_idle": (view["step"] == MAX_REMINDERS - 1 and next_at is not None
+                    and time.time() >= next_at and view["hook_seen_at"] is not None
+                    and time.time() - view["hook_seen_at"] < HOOK_ACTIVE_WINDOW),
+                "result": view["result"], "attempts": view["attempts"], "failures": view["failures"],
                 "note": "contact preference; daemon global switch and Codex availability also apply"}
     finally:
         state.close()
@@ -140,6 +254,13 @@ def queue_hint(credential, message, *, command=None):
         return "failed"
 
 
+def queue_message(batch, step, now):
+    minutes = max(0, int((now - batch["oldest"]) // 60))
+    return (inbox_summary(batch) + f", oldest waiting {minutes} min. "
+            "Use the agent-bus skill: receive with `bus recv --all --text`, handle them, "
+            f"then return to the wait. (reminder {step} of {MAX_REMINDERS})")
+
+
 class WakeWorker:
     def __init__(self, server, *, command=None):
         self.server = server
@@ -165,23 +286,6 @@ class WakeWorker:
                 # leak credentials through traceback/CompletedProcess repr.
                 continue
 
-    def waiting(self, contact, now):
-        fact = self.server.presence_snapshot().get(str(contact), {})
-        ended = fact.get("last_wait_ended_at")
-        return fact.get("wait_active") or (ended is not None and now - ended < WAIT_GRACE)
-
-    def batch(self, conn, contact, after, now):
-        where = ("to_contact=? AND id>? AND kind IN ('dm','mention') "
-                 "AND acked_at IS NULL AND abandoned_at IS NULL "
-                 "AND (lease_until IS NULL OR lease_until<=?) AND created<=?")
-        params = (contact, after, now, now - MIN_AGE)
-        row = conn.execute("SELECT COUNT(*) n,MAX(id) newest FROM inbox_items WHERE " + where,
-                           params).fetchone()
-        return {"count": row["n"], "after": row["newest"] or after,
-                "samples": [dict(r) for r in conn.execute(
-                    "SELECT kind,from_contact,room_id FROM inbox_items WHERE " + where
-                    + " ORDER BY id DESC LIMIT 3", params)]}
-
     def tick(self, now=None):
         now = time.time() if now is None else now
         if not getattr(self.server, "codex_wake_enabled", True) or self.stop_event.is_set():
@@ -191,7 +295,7 @@ class WakeWorker:
         try:
             state = open_state(self.server.db_path)
             candidates = conn.execute(
-                "SELECT c.id,b.id binding_id,b.credential FROM contacts c "
+                "SELECT c.id contact_id,b.id binding_id,b.credential,b.bound_at FROM contacts c "
                 "JOIN contact_bindings b ON b.contact_id=c.id AND b.released_at IS NULL "
                 "WHERE c.retired_at IS NULL AND c.kind='agent' AND c.harness='codex' "
                 "AND (c.machine_name IS NULL OR c.machine_name='' OR lower(c.machine_name)=?)",
@@ -199,30 +303,10 @@ class WakeWorker:
             for actor in candidates:
                 if self.stop_event.is_set():
                     break
-                contact, binding = actor["id"], actor["binding_id"]
-                if self.waiting(contact, now):
+                contact, binding = actor["contact_id"], actor["binding_id"]
+                ticket = claim_reminder(self.server, conn, state, actor, now, "queue")
+                if not ticket:
                     continue
-                state.execute("BEGIN IMMEDIATE")
-                pref = state.execute("SELECT enabled FROM preferences WHERE contact_id=?", (contact,)).fetchone()
-                old = state.execute("SELECT * FROM attempts WHERE contact_id=?", (contact,)).fetchone()
-                if (pref and not pref[0]) or (old and now - old["attempted_at"] < COOLDOWN):
-                    state.rollback()
-                    continue
-                if waiting_for_response(conn, contact, binding, old):
-                    state.rollback()
-                    continue
-                after = old["watermark"] if old and old["binding_id"] == binding else 0
-                batch = self.batch(conn, contact, after, now)
-                if not batch["count"]:
-                    state.rollback()
-                    continue
-                # Commit the attempt before any external action, including failure.
-                state.execute("INSERT INTO attempts(contact_id,binding_id,watermark,attempted_at,attempts,result) "
-                              "VALUES(?,?,?,?,1,'reserved') ON CONFLICT(contact_id) DO UPDATE SET "
-                              "binding_id=excluded.binding_id,watermark=excluded.watermark,"
-                              "attempted_at=excluded.attempted_at,attempts=attempts+1,result='reserved'",
-                              (contact, binding, batch["after"], now))
-                state.commit()
                 # Minimize the unavoidable check/queue race. Do not hold main DB
                 # locks across a subprocess: normal recv must remain responsive.
                 current = conn.execute("SELECT b.id FROM contact_bindings b JOIN contacts c ON c.id=b.contact_id "
@@ -230,17 +314,13 @@ class WakeWorker:
                                        "AND c.retired_at IS NULL AND c.harness='codex'",
                                        (binding, contact)).fetchone()
                 pref = state.execute("SELECT enabled FROM preferences WHERE contact_id=?", (contact,)).fetchone()
-                fresh = self.batch(conn, contact, after, now)
-                if (not current or self.waiting(contact, now) or not fresh["count"]
+                fresh = pending_batch(conn, contact, now)
+                if (not current or waiting(self.server, contact, now) or not fresh["count"]
                         or (pref and not pref[0]) or self.stop_event.is_set()):
                     outcome = "suppressed"
                 else:
-                    outcome = queue_hint(actor["credential"], _message(batch), command=self.command)
-                state.execute("UPDATE attempts SET result=?,failures=failures+?,queued=queued+? "
-                              "WHERE contact_id=? AND binding_id=? AND attempted_at=?",
-                              (outcome, int(outcome not in ("queued", "suppressed")), int(outcome == "queued"),
-                               contact, binding, now))
-                state.commit()
+                    outcome = queue_hint(actor["credential"], queue_message(fresh, ticket["step"], now), command=self.command)
+                finish_reminder(state, ticket, outcome)
         finally:
             if state:
                 state.close()

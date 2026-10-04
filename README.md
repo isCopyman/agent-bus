@@ -346,9 +346,10 @@ chain. Messaging and lifecycle correctness do not depend on hook delivery.
 
 PostToolUse adds a best-effort new-mail hint while the agent is working;
 UserPromptSubmit is a fallback. Both emit the harness's `additionalContext` JSON
-only when a bound session has new, unleased DM/mention inbox IDs. Hints are factual
-statements, not system-like instructions. They never
-include message bodies, receive/lease/ACK anything, clear debts, or enrol contacts.
+when a bound session has new, unleased DM/mention inbox IDs, or a shared scheduled
+reminder is due (see below). Hints contain counts/routes and a short skill-use
+suggestion, never message bodies or titles. They never receive/lease/ACK anything,
+clear debts, or enrol contacts.
 Unbound sessions, malformed input, timeouts, and network/configuration failures
 are silent and exit successfully. Bus commands and wait-control calls are skipped.
 The daemon's advisory active-receive observation also suppresses hints.
@@ -358,9 +359,11 @@ across both events and project/global installations. State is local under
 `~/.agent-bus/hook-state` (`BUS_HOOK_STATE_DIR` overrides it); keys hash the server
 URL and session, and contain no raw session credentials. Binding changes reset
 the watermark. The hook has a 1.5-second internal budget and a 2-second configured
-timeout. It uses one authenticated, read-only `/v1/hooks/peek` request rather than
-the normal CLI preflight/command/attachment path. Unchanged mail, reply debts,
-follow coalescing, and re-delivery of older IDs do not generate repeated reminders.
+timeout. It uses one authenticated `/v1/hooks/peek` request rather than the normal
+CLI preflight/command/attachment path. The main bus DB stays read-only; the
+Codex reminder sidecar records hook activity and shared reminder steps. The
+immediate hint still uses a per-new-ID watermark, independent of the timed
+reminder counter. Reply debts and follow coalescing never trigger these hints.
 This is notification deduplication, not reliable delivery: normal `recv`/`owed`
 remain necessary, and a missed hint cannot consume a message.
 
@@ -373,19 +376,49 @@ cannot act as the parent contact. Grok's inherited Claude hooks are deliberately
 silent for its camelCase payloads in this MVP; only Codex/Claude snake_case input
 is supported. Identity comes from the actual session ID, not a `source` label.
 
-### Codex idle-message wake (default on)
+### Codex shared reminders and idle-message wake (default on)
 
-The daemon checks every 30 seconds for unACKed, unabandoned DM/mention items
-at least 3 minutes old whose delivery lease is absent or expired. It submits a
-factual `[agent-bus] N new inbox item(s) (...)` through `codex queue` only for
-active Codex contacts bound to a full session UUID on this machine (or with no
-recorded machine). Active recv waits, plus a 5-second grace between wait slices,
-suppress this fallback. No message body, instruction, session ID, or secret is
-included in the hint. Inbox delivery/ACK, room reads, debts, and hook watermarks
-are untouched. This fallback does not replace the skill's live-wait obligation.
+Immediate new-ID hook hints do not consume the timed reminder allowance.
+For unACKed, unabandoned DM/mention items with no active lease, one shared
+staircase follows: oldest pending item reaches **5 minutes**, then **10 minutes**
+after that reminder, then **10 minutes** after the second. At most **3 counted
+reminders** occur without subsequent bus activity; new messages do not reset it.
+The daemon checks every 30 seconds. For steps 1 and 2, a hook request within the
+last **120 seconds** reserves the channel for the next tool/prompt hook; otherwise
+the daemon uses `codex queue`. A shared sidecar transaction prevents the two
+channels from spending the same step. Concurrent immediate and scheduled hook
+hints are combined into one context message (only the due scheduled step counts).
+
+**Step 3 is queue-only.** While hooks remain active it stays unspent; due hook
+reminders may continue at most every 10 minutes without consuming step 3. When
+hooks stop for 120 seconds and mail remains unread, the daemon spends the final
+step with queue, then stops. New-ID immediate hook hints remain independent.
+Active recv waits, plus a 5-second grace between wait slices, suppress scheduled
+hints. No extra reminders are added for already-read but unanswered requests:
+Stop/`recv --wait`/`owed` already cover those.
+
+Any bus activity (`contacts.last_seen`, exposed as `last_activity_at`, or
+claimed/ACK timestamps) strictly later than the last reminder resets the steps;
+rebinding also resets them. After activity/rebinding, the first reminder gets a
+fresh five-minute grace: its baseline is the later of oldest pending creation,
+last bus activity, and binding creation. Hook peeks and status inspection never
+refresh bus activity. The old queue watermark, fixed 600-second cooldown, and
+single-unanswered-wake gate are no longer used.
+
+Only active Codex contacts participate in scheduled reminders. Queue additionally
+requires a full session UUID on the daemon's machine (or no recorded machine).
+Both channels omit message bodies, titles, session IDs, and secrets:
+
+```text
+[agent-bus] 2 unread inbox items (DM from u7; @mention in r1). Receive them with the agent-bus skill when you reach a convenient point.
+[agent-bus] 2 unread inbox items (DM from u7; @mention in r1), oldest waiting 15 min. Use the agent-bus skill: receive with `bus recv --all --text`, handle them, then return to the wait. (reminder 2 of 3)
+```
+
+Inbox delivery/ACK, room reads, and debts are untouched. This fallback does not
+replace the skill's live-wait obligation.
 
 ```bash
-bus contacts wake status     # own contact preference and safe attempt counters
+bus contacts wake status     # step, next time, stopped, channel, waiting-for-idle
 bus contacts wake off        # persistent opt-out for this contact
 bus contacts wake on
 bus serve --no-codex-wake    # global off for this daemon launch
@@ -394,32 +427,26 @@ bus serve --no-codex-wake    # global off for this daemon launch
 
 Both global and contact switches default to on. `bus doctor` reports the daemon's
 global `codex_wake_enabled` flag; a contact preference alone does not guarantee
-that wake is available. Each contact gets at most one attempt per 10 minutes,
-including failures. In addition, **at most one unanswered wake** is allowed per
-binding: after a queued wake, new mail cannot cause more queue messages until
-the contact's `last_activity_at` (stored as `contacts.last_seen`) or an inbox
-receive/ACK timestamp is strictly later than the attempted time. Read-only
-status queries and peeks do not count. `bus contacts wake status` exposes
-`waiting_for_response`; rebinding clears this gate but retains the cooldown.
-Timeouts and crash-left reservations conservatively count as unanswered because
-the queue result is uncertain; known failures that did not queue do not. There
-is no queue cancellation: activity is response evidence, not proof the previous
-hint was consumed. The daemon discards subprocess stdout/stderr, enforces a
+that wake is available. Switches control scheduled reminders on both channels,
+not the separate immediate new-ID hook. Status exposes `reminder_step`,
+`next_reminder_at` (Unix time), `stopped`, `last_channel`, and
+`third_waiting_for_idle`. Next time is the policy due time, not a delivery promise
+when disabled, waiting, or busy. The daemon discards subprocess stdout/stderr, enforces a
 10-second timeout, and records only fixed failure codes/counters. Missing Codex,
 unsupported Windows wrappers, failures, and timeouts produce no repeated logs.
 On Windows the npm native binary or a PATH `codex.exe` is required; no shell or
 batch interpolation is used and no console window is opened.
 
-Preferences, binding ID, inbox watermark, timestamps, and counters persist in
+Preferences, binding ID, hook recency, step, timestamps, and counters persist in
 `<bus.db>.codex-wake.sqlite3` next to the bus database; **back up and restore both
 together**. The sidecar contains no credentials or message bodies. It is separate
 from the main schema so wake never migrates or writes the message database.
-The watermark is reserved **before** invoking Codex, even on failure: a crash or
-timeout cannot make the same batch repeatedly queue. This is best-effort,
-at-most-one attempt per binding/batch, not exactly-once delivery. Older IDs that
-later lose their lease, failed batches, and re-deliveries below the watermark
-do not retry; newer IDs can trigger after cooldown once the response gate is clear. Rebinding resets the message
-watermark but preserves the contact cooldown and preference.
+Steps are reserved **before** external delivery, including failures/timeouts, to
+avoid retry storms and duplicate queue messages after a crash. Counters describe
+bounded attempts, not proof of model consumption; a lost hook response can spend
+a step without displaying it. This is best-effort, not exactly-once delivery.
+Upgrade preserves preferences and converts a possibly delivered legacy attempt
+into step 1; old attempt rows remain audit-only and their watermark is ignored.
 
 Limitations: a Desktop conversation observed open and idle can resume after a
 queue message; a conversation with no attached client may only process it when

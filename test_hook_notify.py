@@ -20,6 +20,7 @@ from agent_bus.hook_notify import _bus_tool, _notify, peek
 from agent_bus.setup import cmd_setup_hooks, _merge_hook
 from test_bus import BUS, clean_env
 import test_history as history_tests
+from agent_bus import codex_wake
 
 
 class HookNotifyTests(unittest.TestCase):
@@ -93,12 +94,14 @@ class HookNotifyTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         output = json.loads(first.stdout)["hookSpecificOutput"]
         self.assertEqual(output["hookEventName"], "PostToolUse")
-        self.assertIn("2 new inbox item(s)", output["additionalContext"])
+        self.assertIn("2 unread inbox items", output["additionalContext"])
         self.assertIn("DM from u2", output["additionalContext"])
         self.assertIn("@mention in r1", output["additionalContext"])
         self.assertNotIn("DO_NOT_INJECT", first.stdout)
         self.assertNotIn("test01-session", first.stdout)
         self.assertNotIn("run bus", first.stdout)
+        self.assertIn("Receive them with the agent-bus skill when you reach a convenient point.", first.stdout)
+        self.assertNotIn("reminder 1", first.stdout)
         second = self.call("prompt", self.payload(hook_event_name="UserPromptSubmit"))
         self.assertEqual(second.stdout, "")
         self.expire()
@@ -111,11 +114,34 @@ class HookNotifyTests(unittest.TestCase):
         before_new_hint = self.snapshot()
         third = self.call("prompt", self.payload(hook_event_name="UserPromptSubmit"))
         self.assertEqual(json.loads(third.stdout)["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
-        self.assertIn("1 new inbox item(s)", third.stdout)
+        self.assertIn("1 unread inbox items", third.stdout)
         self.assertEqual(self.snapshot(), before_new_hint)
         self.assertFalse(Path(self.env["BUS_DOWNLOAD_DIR"]).exists())
         for path in Path(self.env["BUS_HOOK_STATE_DIR"]).glob("*.json"):
             self.assertNotIn("test01-session", path.read_text())
+
+    def test_real_http_hook_immediate_then_shared_reminder_without_advancing_reads(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
+        self.server.codex_wake_enabled = True
+        before = self.snapshot()
+        with patch.object(codex_wake.time, "time", return_value=200):
+            immediate = self.call()
+        self.assertIn("2 unread inbox items", immediate.stdout)
+        with contextlib.closing(codex_wake.open_state(self.db)) as state:
+            self.assertEqual(state.execute("SELECT step FROM reminders WHERE contact_id=1").fetchone()[0], 0)
+        self.expire()
+        with patch.object(codex_wake.time, "time", return_value=405):
+            scheduled = self.call()
+        self.assertIn("2 unread inbox items", scheduled.stdout)  # Same IDs, scheduled path.
+        self.assertNotIn("reminder 1", scheduled.stdout)
+        with contextlib.closing(codex_wake.open_state(self.db)) as state:
+            row = state.execute("SELECT step,channel FROM reminders WHERE contact_id=1").fetchone()
+            self.assertEqual(tuple(row), (1, "hook"))
+        self.expire()
+        with patch.object(codex_wake.time, "time", return_value=406):
+            self.assertEqual(self.call().stdout, "")
+        self.assertEqual(self.snapshot(), before)
 
     def test_parallel_project_global_duplicates_emit_at_most_once(self):
         processes = [subprocess.Popen([sys.executable, BUS, "hook-context", "--event", "tool"],

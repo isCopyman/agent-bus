@@ -119,7 +119,7 @@ def _read_payload():
     return None
 
 
-def _message(result):
+def inbox_summary(result):
     if type(result.get("count")) is not int or result["count"] <= 0:
         return None
     labels = []
@@ -131,7 +131,13 @@ def _message(result):
         elif kind == "mention" and type(room) is int and room > 0:
             labels.append(f"@mention in r{room}")
     summary = "; ".join(dict.fromkeys(labels))
-    return f"[agent-bus] {result['count']} new inbox item(s)" + (f" ({summary})" if summary else "") + "."
+    return f"[agent-bus] {result['count']} unread inbox items" + (f" ({summary})" if summary else "")
+
+
+def _message(result):
+    summary = inbox_summary(result)
+    return (summary + ". Receive them with the agent-bus skill when you reach a convenient point."
+            if summary else None)
 
 
 def _notify(args, payload, deadline):
@@ -184,7 +190,9 @@ def _notify(args, payload, deadline):
         if not result.get("bound"):
             _save(path, {"checked_at": now})
             return None
-        message = _message(result)
+        # Scheduled reminders share the daemon's bounded staircase. The immediate
+        # new-ID watermark remains independent; combine simultaneous hints once.
+        message = _message(result.get("reminder") or result)
         state.update(binding=result.get("binding"), after=result.get("after", 0))
         _save(path, state)
         if message:

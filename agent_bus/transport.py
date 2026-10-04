@@ -1008,6 +1008,14 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                 result = peek(conn, request, waiting=waiting)
             finally:
                 conn.close()
+            if result.get("bound"):
+                try:
+                    from .codex_wake import hook_reminder
+                    reminder = hook_reminder(self.server, request)
+                    if reminder:
+                        result["reminder"] = reminder
+                except Exception:
+                    pass  # Scheduled reminder failure must not drop the immediate new-ID hint.
             self._json(200, result, {"Cache-Control": "no-store"})
         except Exception:
             # No echo of the credential, request payload, or database paths.
