@@ -51,6 +51,7 @@ def _item_dict(conn, row, project=None):
         "from_contact": f"u{row['from_contact']}" if row["from_contact"] else None,
         "to": recipient, "from": sender,
         "body": row["body"], "created": row["created"],
+        "urgent": bool(row["urgent"]),
     }
     if "dm_id" in row.keys() and row["dm_id"] is not None:
         out["dm_id"] = row["dm_id"]
@@ -230,25 +231,28 @@ def cmd_send(conn, args):
         return {"ok": False, "error": "attachment-not-found", "detail": str(exc)}
     needs_reply = 0 if (args.notify or (args.reply_to and not args.force_needs_reply)) else 1
     created = _now()
+    from .urgent import accept_urgent, receipt
+    urgent = accept_urgent(conn, actor["contact_id"], getattr(args, "urgent", False), created)
     reply_to_dm = ((original["dm_id"] or original["id"])
                    if args.reply_to else None)
     dm_cur = conn.execute(
         "INSERT INTO direct_messages(from_contact,to_contact,body,attachments,needs_reply,"
-        "in_reply_to,created) VALUES(?,?,?,?,?,?,?)",
+        "in_reply_to,created,urgent) VALUES(?,?,?,?,?,?,?,?)",
         (actor["contact_id"], target["id"], args.body, attachments,
-         needs_reply, reply_to_dm, created),
+         needs_reply, reply_to_dm, created, urgent),
     )
     cur = conn.execute(
         "INSERT INTO inbox_items(to_contact,kind,from_contact,body,attachments,needs_reply,"
-        "in_reply_to,dm_id,created) VALUES(?,'dm',?,?,?,?,?,?,?)",
+        "in_reply_to,dm_id,created,urgent) VALUES(?,'dm',?,?,?,?,?,?,?,?)",
         (target["id"], actor["contact_id"], args.body, attachments,
-         needs_reply, args.reply_to, dm_cur.lastrowid, created),
+         needs_reply, args.reply_to, dm_cur.lastrowid, created, urgent),
     )
     conn.commit()
     item = {"to": _contact_label(conn, target["id"], target_room),
             "to_contact": f"u{target['id']}", "msgid": cur.lastrowid,
             "dm_id": dm_cur.lastrowid}
     out = {"ok": True, "sent": [item]}
+    receipt(out, getattr(args, "urgent", False), urgent)
     try:
         presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
     except json.JSONDecodeError:

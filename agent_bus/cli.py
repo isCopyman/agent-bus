@@ -131,6 +131,7 @@ Run `bus COMMAND --help` for command-specific options.""")
     send.add_argument("--body", required=True)
     send.add_argument("--attach", action="append", default=[])
     send.add_argument("--notify", action="store_true")
+    send.add_argument("--urgent", action="store_true", help="interrupting correction/stop/follow-up; 10 per sender per hour")
     send.add_argument("--reply-to", dest="reply_to", type=int)
     send.add_argument("--needs-reply", dest="force_needs_reply", action="store_true")
     send.add_argument("--from", dest="sender", default=os.environ.get("BUS_ROLE"),
@@ -212,6 +213,7 @@ Run `bus COMMAND --help` for command-specific options.""")
     post.add_argument("--body", required=True)
     post.add_argument("--attach", action="append", default=[])
     post.add_argument("--mention", action="append", default=[])
+    post.add_argument("--urgent", action="store_true", help="urgent for mentioned recipients only; requires --mention")
     post.add_argument("--ask", action="store_true",
                       help="track a reply from the mentioned contacts (visible to both sides, "
                            "never nagged automatically)")

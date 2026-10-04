@@ -93,7 +93,7 @@ def _delivery_state(row):
 
 _UNIFIED_SQL = """
 WITH unified AS (
-    SELECT 'room' AS kind,p.id,p.created,p.body,p.attachments,p.from_contact,
+    SELECT 'room' AS kind,p.id,p.created,p.body,p.attachments,p.from_contact,p.urgent,
            NULL AS to_contact,p.room_id,p.reply_to_post AS reply_to,
            NULL AS inbox_id,NULL AS needs_reply,NULL AS claimed_at,
            NULL AS lease_until,NULL AS acked_at,NULL AS attempts,NULL AS abandoned_at,
@@ -108,7 +108,7 @@ WITH unified AS (
            NULL AS replied
     FROM room_posts p
     UNION ALL
-    SELECT 'dm' AS kind,d.id,d.created,d.body,d.attachments,d.from_contact,
+    SELECT 'dm' AS kind,d.id,d.created,d.body,d.attachments,d.from_contact,d.urgent,
            d.to_contact,NULL AS room_id,d.in_reply_to AS reply_to,
            i.id AS inbox_id,d.needs_reply,i.claimed_at,i.lease_until,i.acked_at,
            i.attempts,i.abandoned_at,0 AS mention_count,0 AS ask_count,0 AS reply_count,
@@ -210,6 +210,7 @@ def _decorate(conn, rows):
             "id": row["id"],
             "created": row["created"],
             "body": row["body"],
+            "urgent": bool(row["urgent"]),
             "from_contact": f"u{row['from_contact']}" if row["from_contact"] else None,
             "from": sender["display_name"] if sender else None,
             "from_retired": bool(sender and sender["retired_at"] is not None),

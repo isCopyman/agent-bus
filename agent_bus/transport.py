@@ -1013,7 +1013,10 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                     from .codex_wake import hook_reminder
                     reminder = hook_reminder(self.server, request)
                     if reminder:
-                        result["reminder"] = reminder
+                        if reminder.get("urgent_context"):
+                            result["urgent_context"] = reminder["urgent_context"]
+                        else:
+                            result["reminder"] = reminder
                 except Exception:
                     pass  # Scheduled reminder failure must not drop the immediate new-ID hint.
             self._json(200, result, {"Cache-Control": "no-store"})
@@ -1203,6 +1206,10 @@ class _BusHTTPHandler(http.server.BaseHTTPRequestHandler):
                         encoding="utf-8", env=env, timeout=self.server.command_timeout)
                 finally:
                     self.server.end_wait(wait_contact)
+            if command in ("send", "post") and proc.returncode == 0 and getattr(parsed, "urgent", False):
+                worker = getattr(self.server, "wake_worker", None)
+                if worker:
+                    worker.trigger_event.set()  # Dispatch in worker, never block the sender on queue.
             self._json(200, {"code": proc.returncode, "stdout": proc.stdout,
                              "stderr": proc.stderr})
         except subprocess.TimeoutExpired:
@@ -1289,6 +1296,7 @@ def cmd_serve(args):
           "note": "Docker uses host.docker.internal; remote hosts should use a VPN or TLS"})
     from .codex_wake import WakeWorker
     wake_worker = WakeWorker(server)
+    server.wake_worker = wake_worker
     if server.codex_wake_enabled:
         wake_worker.start()
     try:

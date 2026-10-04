@@ -200,7 +200,7 @@ def cmd_history(conn, args):
         selections, parameters = [], []
         if kind in ("dm", "all"):
             sql = ("SELECT 'dm' AS kind,id,created,from_contact,to_contact,NULL AS room_id,"
-                   "body,attachments,in_reply_to AS reply_id,needs_reply "
+                   "body,attachments,in_reply_to AS reply_id,needs_reply,urgent "
                    "FROM direct_messages WHERE id<=?")
             parameters.append(caps[0])
             if peer is not None:
@@ -212,7 +212,7 @@ def cmd_history(conn, args):
             selections.append(sql)
         if kind in ("room", "all"):
             sql = ("SELECT 'room' AS kind,id,created,from_contact,NULL AS to_contact,room_id,"
-                   "body,attachments,reply_to_post AS reply_id,0 AS needs_reply "
+                   "body,attachments,reply_to_post AS reply_id,0 AS needs_reply,urgent "
                    "FROM room_posts p WHERE id<=?")
             parameters.append(caps[1])
             if room is not None:
@@ -271,13 +271,13 @@ def _around(conn, args):
         center, kind = _ledger_ref(conn, args.around)
         if kind == "room":
             select = ("SELECT 'room' AS kind,id,created,from_contact,NULL AS to_contact,room_id,"
-                      "body,attachments,reply_to_post AS reply_id,0 AS needs_reply FROM room_posts")
+                      "body,attachments,reply_to_post AS reply_id,0 AS needs_reply,urgent FROM room_posts")
             where = "room_id=?"
             params = [center["room_id"]]
             scope_argv = ["--room", f"r{center['room_id']}"]
         else:
             select = ("SELECT 'dm' AS kind,id,created,from_contact,to_contact,NULL AS room_id,"
-                      "body,attachments,in_reply_to AS reply_id,needs_reply FROM direct_messages")
+                      "body,attachments,in_reply_to AS reply_id,needs_reply,urgent FROM direct_messages")
             # IS rather than = preserves NULL/system-origin conversations.
             where = "((from_contact IS ? AND to_contact IS ?) OR (from_contact IS ? AND to_contact IS ?))"
             params = [center["from_contact"], center["to_contact"], center["to_contact"], center["from_contact"]]
@@ -322,6 +322,7 @@ def _message(conn, row, attachments):
     result = {"ref": f"{prefix}:{row['id']}", "kind": row["kind"],
               "created": row["created"], "from": contact(row["from_contact"]),
               "body": row["body"], "attachments": attachments,
+              "urgent": bool(row["urgent"]),
               "reply_to": f"{prefix}:{row['reply_id']}" if row["reply_id"] is not None else None}
     if row["kind"] == "dm":
         result["to"] = contact(row["to_contact"])

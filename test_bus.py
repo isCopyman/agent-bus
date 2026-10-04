@@ -744,6 +744,10 @@ def create_schema4_db(path):
             post_id INTEGER,first_post_id INTEGER,last_post_id INTEGER,post_count INTEGER,
             created REAL NOT NULL,claimed_at REAL,lease_until REAL,acked_at REAL,
             attempts INTEGER NOT NULL DEFAULT 0,abandoned_at REAL);
+        CREATE TABLE room_posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,room_id INTEGER NOT NULL REFERENCES rooms(id),
+            from_contact INTEGER NOT NULL REFERENCES contacts(id),body TEXT NOT NULL,
+            attachments TEXT,reply_to_post INTEGER,created REAL NOT NULL);
         PRAGMA user_version=4;
     """)
     t = time.time()
@@ -795,7 +799,7 @@ def test_schema6_in_place_migration(tmp):
         )
         conn.commit()
         check("schema 4 upgrades through schema 6 with duplicate original role names",
-              version == 6 and [row["display_name"] for row in contacts] == ["worker", "worker"]
+              version == 7 and [row["display_name"] for row in contacts] == ["worker", "worker"]
               and all(row["name_source"] == "manual" for row in contacts))
         check("schema 6 keeps partial room names and backfills the durable DM ledger",
               "WHERE archived_at IS NULL" in index_sql and dm["body"] == "schema four message"

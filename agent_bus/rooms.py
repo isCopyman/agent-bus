@@ -254,6 +254,9 @@ def cmd_post(conn, args):
     if args.ask and not mentions:
         conn.rollback()
         return {"ok": False, "error": "ask-requires-mention"}
+    if getattr(args, "urgent", False) and not mentions:
+        conn.rollback()
+        return {"ok": False, "error": "urgent-requires-mention"}
     if args.reply_to_post:
         original = conn.execute("SELECT room_id FROM room_posts WHERE id=?",
                                 (args.reply_to_post,)).fetchone()
@@ -267,11 +270,14 @@ def cmd_post(conn, args):
         return {"ok": False, "error": "attachment-not-found", "detail": str(exc)}
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
+    from .urgent import accept_urgent, receipt
+    created = _now()
+    urgent = accept_urgent(conn, actor["contact_id"], getattr(args, "urgent", False), created)
     cur = conn.execute(
-        "INSERT INTO room_posts(room_id,from_contact,body,attachments,reply_to_post,created) "
-        "VALUES(?,?,?,?,?,?)",
+        "INSERT INTO room_posts(room_id,from_contact,body,attachments,reply_to_post,created,urgent) "
+        "VALUES(?,?,?,?,?,?,?)",
         (room["id"], actor["contact_id"], args.body, attachments,
-         args.reply_to_post, _now()))
+         args.reply_to_post, created, urgent))
     post_id = cur.lastrowid
     snapshot = args.body
     if len(snapshot) > 2000:
@@ -282,9 +288,9 @@ def cmd_post(conn, args):
                      (post_id, contact_id, int(args.ask)))
         conn.execute(
             "INSERT INTO inbox_items(to_contact,kind,from_contact,body,attachments,needs_reply,"
-            "room_id,post_id,created) VALUES(?,'mention',?,?,?,?,?,?,?)",
+            "room_id,post_id,created,urgent) VALUES(?,'mention',?,?,?,?,?,?,?,?)",
             (contact_id, actor["contact_id"], snapshot, attachments, int(args.ask),
-             room["id"], post_id, _now()))
+             room["id"], post_id, created, urgent))
     followers = conn.execute(
         "SELECT contact_id FROM room_members WHERE room_id=? AND left_at IS NULL "
         "AND follow_all=1 AND contact_id!=?", (room["id"], actor["contact_id"])).fetchall()
@@ -311,6 +317,7 @@ def cmd_post(conn, args):
     conn.commit()
     out = {"ok": True, **_room_ref(room), "post": post_id,
            "mentions": [f"u{contact_id}" for contact_id in mentions], "ask": bool(args.ask)}
+    receipt(out, getattr(args, "urgent", False), urgent)
     if mentions:
         try:
             presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
@@ -345,6 +352,7 @@ def _post_dict(conn, row, actor_id):
            "from_contact": f"u{row['from_contact']}",
            "from": author["display_name"] + (" (retired)" if author["retired_at"] else ""),
            "body": row["body"], "created": row["created"],
+           "urgent": bool(row["urgent"]),
            "mentioned_me": mentioned is not None, "owed_by_me": owed}
     asked = [item for item in mentions if item["needs_reply"]]
     if asked:

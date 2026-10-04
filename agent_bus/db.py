@@ -7,7 +7,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class SchemaError(RuntimeError):
@@ -49,7 +49,11 @@ def connect(path):
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
-    _init_schema(conn)
+    try:
+        _init_schema(conn)
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
@@ -69,6 +73,10 @@ def _init_schema(conn):
         ver = 5
     if ver == 5:
         _migrate_v5_to_v6(conn)
+        ver = 6
+    if ver == 6:
+        _repair_schema6_rooms(conn)
+        _migrate_v6_to_v7(conn)
         return
     legacy_tables = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
@@ -217,8 +225,22 @@ def _init_schema(conn):
         );
         """
     )
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    conn.execute("PRAGMA user_version = 6")
     conn.commit()
+    _migrate_v6_to_v7(conn)
+
+
+def _migrate_v6_to_v7(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 6:
+            for table in ("direct_messages", "room_posts", "inbox_items"):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0 CHECK(urgent IN (0,1))")
+            conn.execute("PRAGMA user_version = 7")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _room_name_index_state(conn):

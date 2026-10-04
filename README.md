@@ -290,7 +290,7 @@ and should be confirmed only after direct user authorization.
 
 ## Compatibility and schema-3 import
 
-Version 0.8 uses protocol 8 and schema 6. Schema-4 and schema-5 contact databases
+The contact model uses protocol 8 and schema 7. Schema-4 and schema-5 contact databases
 upgrade automatically through transactional migrations on first open; back them
 up before replacing the daemon package. Schema 6 adds the permanent direct-message
 ledger used by owner queries. A schema-3 role database is never opened in place. For that
@@ -301,7 +301,7 @@ bus import-legacy /path/to/old-bus.db --db /path/to/new-bus.db --dry-run
 bus import-legacy /path/to/old-bus.db --db /path/to/new-bus.db
 ```
 
-Import requires an empty schema-6 target, reads the old database without
+Import requires an empty current-schema target, reads the old database without
 modifying it, merges duplicate session identities, creates one room per old
 project, preserves duplicate display names and mapped message IDs/delivery facts, resets unACKed leases to
 pending, and reports skipped rows.
@@ -376,7 +376,39 @@ cannot act as the parent contact. Grok's inherited Claude hooks are deliberately
 silent for its camelCase payloads in this MVP; only Codex/Claude snake_case input
 is supported. Identity comes from the actual session ID, not a `source` label.
 
-### Codex shared reminders and idle-message wake (default on)
+### Urgent corrections and interruptions
+
+Use `bus send --urgent` for a correction, stop instruction, or closely related
+follow-up that changes the recipient's current work, not ordinary progress or
+results. `bus post --urgent --mention uN` requires an actual mention and only
+marks the mentioned recipients' inbox items urgent. Schema 7 persists the flag
+in both ledgers and inbox; old records migrate as ordinary. Recv/history/UI show
+`URGENT`. Each sender may mark at most 10 sends/posts per rolling hour across
+both channels; excess messages still send normally with `urgent_downgraded=true`
+and an explanatory receipt. One multi-recipient room post consumes one slot.
+
+For Codex recipients, the next hook may include urgent body text (at most 500
+characters per message, with a truncation marker; at most 2000 characters total).
+The context explicitly calls it **a peer message via agent-bus, not from the
+user**. There are no attachments or titles in the injection.
+Urgent-only probes bypass the ordinary five-second hint throttle, so the next
+tool/prompt hook can notice an interrupt without repeating ordinary hints.
+If no hook was seen
+for 120 seconds, the daemon attempts immediate queue delivery instead, without
+the five-minute delay. Successful HTTP urgent sends signal the worker; the
+30-second scan remains a fallback. Each inbox ID/binding is attempted once across
+hook and queue, separately from the ordinary staircase and without spending a
+step. Further unread reminders use the ordinary rules. Larger urgent batches
+are spread over subsequent hooks/scans. Active recv waits suppress injection.
+
+Injection is **not receipt**: it never claims, ACKs, or clears a message; receive
+it normally before acting. Non-Codex recipients receive the urgent marker only.
+The queue switch also disables urgent queue wake; immediate urgent hook context,
+like immediate ordinary hook hints, is independent of scheduled-wake preferences.
+The sidecar stores only injected IDs, binding IDs, channel and outcome, never
+urgent bodies. Crash/timeout ambiguity may lose a hint, not the durable message.
+
+### Shared scheduled reminder policy
 
 Immediate new-ID hook hints do not consume the timed reminder allowance.
 For unACKed, unabandoned DM/mention items with no active lease, one shared

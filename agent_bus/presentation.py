@@ -44,6 +44,8 @@ def format_history(result, *, code=0, verbose=False):
             room = message["room"]
             route += f" → {room['name']}({room['room']})"
         header = f"{message['ref']} | {_history_time(message['created'])} | {route}"
+        if message.get("urgent"):
+            header += " | URGENT"
         if message.get("reply_to"):
             header += " | re " + message["reply_to"]
         lines.append(header)
@@ -106,6 +108,8 @@ def _message(message):
     required = message.get("needs_reply") is True
     lines = [f"Inbox #{item_id} | From: {message.get('from') or 'unknown'} "
              f"({sender or 'no contact'}) | {kind}"]
+    if message.get("urgent"):
+        lines[0] += " | URGENT"
     if room is not None or message.get("room_name") is not None:
         lines.append(f"Room: {message.get('room_name') or room} ({room})"
                      + (f" | Post #{post_id}" if post_id is not None else ""))
@@ -149,7 +153,7 @@ def _message(message):
     known = {"id", "kind", "from", "from_contact", "to", "to_contact", "body",
              "created", "dm_id", "in_reply_to", "room", "room_id", "room_name",
              "post_id", "first_post_id", "last_post_id", "post_count", "needs_reply",
-             "reply_hint", "read_hint", "attachments", "note", "delivery"}
+             "reply_hint", "read_hint", "attachments", "note", "delivery", "urgent"}
     extra = {key: value for key, value in message.items() if key not in known}
     if extra:
         lines.append("Additional fields: " + _dump(extra))

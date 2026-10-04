@@ -172,12 +172,13 @@ def _notify(args, payload, deadline):
             state = {}
         now = time.time()
         checked = state.get("checked_at")
-        if isinstance(checked, (int, float)) and 0 <= now - checked < THROTTLE_SECONDS:
-            return None
-        state["checked_at"] = now
+        throttled = isinstance(checked, (int, float)) and 0 <= now - checked < THROTTLE_SECONDS
+        if not throttled:
+            state["checked_at"] = now
         _save(path, state)  # Failures are throttled too; no message watermark advances.
         request = {"client_protocol": PROTOCOL_VERSION, "session": supplied,
-                   "after": state.get("after", 0), "binding": state.get("binding")}
+                   "after": state.get("after", 0), "binding": state.get("binding"),
+                   "urgent_only": throttled}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -192,8 +193,9 @@ def _notify(args, payload, deadline):
             return None
         # Scheduled reminders share the daemon's bounded staircase. The immediate
         # new-ID watermark remains independent; combine simultaneous hints once.
-        message = _message(result.get("reminder") or result)
-        state.update(binding=result.get("binding"), after=result.get("after", 0))
+        message = result.get("urgent_context") or (None if throttled else _message(result.get("reminder") or result))
+        if not throttled and not result.get("urgent_context"):
+            state.update(binding=result.get("binding"), after=result.get("after", 0))
         _save(path, state)
         if message:
             return {"hookSpecificOutput": {"hookEventName": EVENTS[args.event],

@@ -43,6 +43,9 @@ def open_state(db_path, *, timeout=1.0):
 
 def _init_state(conn):
     conn.execute("BEGIN IMMEDIATE")
+    conn.execute("CREATE TABLE IF NOT EXISTS urgent_dispatch (contact_id INTEGER,binding_id INTEGER,"
+                 "inbox_id INTEGER,channel TEXT,attempted_at REAL,result TEXT,"
+                 "PRIMARY KEY(contact_id,binding_id,inbox_id))")
     existing = conn.execute("SELECT 1 FROM sqlite_master WHERE name='reminders' AND type='table'").fetchone()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS preferences (
@@ -152,10 +155,47 @@ def finish_reminder(state, ticket, outcome):
     state.commit()
 
 
+def claim_urgent(server, conn, state, actor, now, channel):
+    from .urgent import format_urgent
+    contact, binding = actor["contact_id"], actor["binding_id"]
+    state.execute("BEGIN IMMEDIATE")
+    try:
+        if channel == "hook":
+            state.execute("INSERT INTO reminders(contact_id,binding_id,hook_seen_at) VALUES(?,?,?) "
+                          "ON CONFLICT(contact_id) DO UPDATE SET hook_seen_at=excluded.hook_seen_at",
+                          (contact, binding, now))
+        recent = state.execute("SELECT hook_seen_at FROM reminders WHERE contact_id=?", (contact,)).fetchone()
+        pref = state.execute("SELECT enabled FROM preferences WHERE contact_id=?", (contact,)).fetchone()
+        if waiting(server, contact, now) or (channel == "queue" and (
+                not getattr(server, "codex_wake_enabled", False) or (pref and not pref[0]) or
+                (recent and recent[0] is not None and now - recent[0] < HOOK_ACTIVE_WINDOW))):
+            state.commit()
+            return None
+        seen = {row[0] for row in state.execute("SELECT inbox_id FROM urgent_dispatch WHERE contact_id=? AND binding_id=?",
+                                               (contact, binding))}
+        items = [dict(row) for row in conn.execute(
+            "SELECT id,from_contact,substr(body,1,501) body FROM inbox_items "
+            "WHERE to_contact=? AND urgent=1 AND kind IN ('dm','mention') "
+            "AND acked_at IS NULL AND abandoned_at IS NULL AND (lease_until IS NULL OR lease_until<=?) ORDER BY id",
+            (contact, now)) if row["id"] not in seen]
+        text, ids = format_urgent(items)
+        state.executemany("INSERT INTO urgent_dispatch VALUES(?,?,?,?,?,'reserved')",
+                          [(contact, binding, ident, channel, now) for ident in ids])
+        state.commit()
+        return {"contact": contact, "binding": binding, "ids": ids, "text": text} if ids else None
+    except Exception:
+        state.rollback()
+        raise
+
+
+def finish_urgent(state, ticket, outcome):
+    state.executemany("UPDATE urgent_dispatch SET result=? WHERE contact_id=? AND binding_id=? AND inbox_id=?",
+                      [(outcome, ticket["contact"], ticket["binding"], ident) for ident in ticket["ids"]])
+    state.commit()
+
+
 def hook_reminder(server, request, now=None):
     """Record hook activity and share scheduled steps; the main DB stays read-only."""
-    if not getattr(server, "codex_wake_enabled", False):
-        return None
     now = time.time() if now is None else now
     conn = connect_readonly(server.db_path, timeout=.1)
     state = None
@@ -167,6 +207,12 @@ def hook_reminder(server, request, now=None):
         if actor is None:
             return None
         state = open_state(server.db_path, timeout=.1)
+        urgent = claim_urgent(server, conn, state, actor, now, "hook")
+        if urgent:
+            finish_urgent(state, urgent, "hook-returned")
+            return {"urgent_context": urgent["text"]}
+        if request.get("urgent_only"):
+            return None
         ticket = claim_reminder(server, conn, state, actor, now, "hook")
         if ticket:
             finish_reminder(state, ticket, "hook-returned")
@@ -266,6 +312,7 @@ class WakeWorker:
         self.server = server
         self.command = command
         self.stop_event = threading.Event()
+        self.trigger_event = threading.Event()
         self.thread = None
 
     def start(self):
@@ -274,11 +321,16 @@ class WakeWorker:
 
     def stop(self):
         self.stop_event.set()
+        self.trigger_event.set()
         if self.thread:
             self.thread.join(timeout=QUEUE_TIMEOUT + 2)
 
     def run(self):
-        while not self.stop_event.wait(SCAN_INTERVAL):
+        while not self.stop_event.is_set():
+            self.trigger_event.wait(SCAN_INTERVAL)
+            self.trigger_event.clear()
+            if self.stop_event.is_set():
+                break
             try:
                 self.tick()
             except Exception:
@@ -304,6 +356,15 @@ class WakeWorker:
                 if self.stop_event.is_set():
                     break
                 contact, binding = actor["contact_id"], actor["binding_id"]
+                urgent = claim_urgent(self.server, conn, state, actor, now, "queue")
+                if urgent:
+                    current = conn.execute("SELECT 1 FROM contact_bindings WHERE id=? AND released_at IS NULL",
+                                           (binding,)).fetchone()
+                    outcome = (queue_hint(actor["credential"], urgent["text"], command=self.command)
+                               if current and not waiting(self.server, contact, now) and not self.stop_event.is_set()
+                               else "suppressed")
+                    finish_urgent(state, urgent, outcome)
+                    continue  # Immediate urgent delivery never consumes a scheduled step.
                 ticket = claim_reminder(self.server, conn, state, actor, now, "queue")
                 if not ticket:
                     continue

@@ -143,6 +143,28 @@ class HookNotifyTests(unittest.TestCase):
             self.assertEqual(self.call().stdout, "")
         self.assertEqual(self.snapshot(), before)
 
+    def test_real_http_urgent_injects_body_as_peer_message_once(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
+            conn.execute("UPDATE inbox_items SET urgent=1 WHERE id=20")
+        before = self.snapshot()
+        first = self.call()
+        self.assertIn("URGENT message #20", first.stdout)
+        self.assertIn("DO_NOT_INJECT_BODY", first.stdout)  # Explicit --urgent exception only.
+        self.assertNotIn("DO_NOT_INJECT_MENTION", first.stdout)
+        self.assertIn("not from the user", first.stdout)
+        self.assertIn("It stays unread", first.stdout)
+        # Within the ordinary 5-second throttle a new urgent item still injects.
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE inbox_items SET urgent=1 WHERE id=21")
+        second = self.call()
+        self.assertIn("URGENT message #21", second.stdout)
+        self.assertIn("DO_NOT_INJECT_MENTION", second.stdout)
+        self.assertEqual(self.call().stdout, "")
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE inbox_items SET urgent=0 WHERE id=21")
+        self.assertEqual(self.snapshot(), before)
+
     def test_parallel_project_global_duplicates_emit_at_most_once(self):
         processes = [subprocess.Popen([sys.executable, BUS, "hook-context", "--event", "tool"],
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
