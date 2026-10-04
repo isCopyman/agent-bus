@@ -290,7 +290,7 @@ and should be confirmed only after direct user authorization.
 
 ## Compatibility and schema-3 import
 
-The contact model uses protocol 8 and schema 7. Schema-4 and schema-5 contact databases
+The contact model uses protocol 8 and schema 8. Schema-4 and schema-5 contact databases
 upgrade automatically through transactional migrations on first open; back them
 up before replacing the daemon package. Schema 6 adds the permanent direct-message
 ledger used by owner queries. A schema-3 role database is never opened in place. For that
@@ -336,8 +336,7 @@ online or will act.
 Hooks are optional:
 
 ```bash
-bus setup --hooks --scope project
-bus setup --hooks --scope global
+bus setup --hooks --codex --scope global
 ```
 
 Preview uninstall before applying it:
@@ -349,16 +348,19 @@ bus setup --uninstall --hooks --claude --scope project --dry-run
 ```
 
 Without `--hooks`, uninstall removes the selected harnesses' installed skills
-and owned hooks (default global scope); `--hooks` removes only hooks (default
-project scope). Explicit `--scope project|global` avoids ambiguity. Only commands
+and owned hooks (default global scope); `--hooks` removes only hooks (also default
+global scope). Explicit `--scope project|global` avoids ambiguity. Only commands
 starting with the complete `bus hook-context` command are removed; mixed entries
 keep other hooks and metadata. Unknown skill directories and custom files remain.
 Skill links/junctions are removed as links, never by deleting their shared target;
 linked ancestor directories or hook configuration are conservatively skipped.
 Removed files/links and the previous hook JSON are recoverable under the reported
 `.agent-bus-uninstall-backups/<run>/` paths. Repeated uninstall is a no-op. This
-does not uninstall the executable, revoke hook trust, delete bus data, or stop the
-daemon. Custom skill roots can be selected with `--skill-path`; only directories
+does not uninstall the executable, delete bus data, or stop the daemon. Global
+Codex uninstall also removes the owned plugin/marketplace and exactly its
+`hooks.state` trust keys, preserving other trust entries and configuration comments.
+Plugin recovery copies live under `CODEX_HOME/agent-bus-setup-backups/`.
+Custom skill roots can be selected with `--skill-path`; only directories
 named `agent-bus` with recognizable generated skill content are eligible.
 
 SessionStart identifies already-bound contacts and shows factual inbox/room
@@ -381,13 +383,24 @@ across both events and project/global installations. State is local under
 URL and session, and contain no raw session credentials. Binding changes reset
 the watermark. The hook has a 1.5-second internal budget and a 2-second configured
 timeout. It uses one authenticated `/v1/hooks/peek` request rather than the normal
-CLI preflight/command/attachment path. The main bus DB stays read-only; the
+CLI preflight/command/attachment path. Ordinary hints leave the main DB read-only;
+urgent submission evidence is written to the main DB without consuming inboxes. The
 Codex reminder sidecar records hook activity and shared reminder steps. The
 immediate hint still uses a per-new-ID watermark, independent of the timed
 reminder counter. Reply debts and follow coalescing never trigger these hints.
 This is notification deduplication, not reliable delivery: normal `recv`/`owed`
 remain necessary, and a missed hint cannot consume a message.
 
+`bus setup --hooks --codex --scope global` installs a hooks-only Codex plugin
+through a dedicated local marketplace at `~/.agent-bus/codex-plugin`. It preflights
+the native Codex executable and write access, backs up configuration, and installs
+the plugin before removing owned legacy hooks from CODEX_HOME/current project.
+Each legacy hooks.json keeps one `hooks.json.agent-bus-bak`. Plugin failures restore owned
+configuration/legacy hooks; backups remain for recovery. Plugin installation is
+user-level: `--scope project` is rejected rather than silently installing globally.
+Project uninstall still cleans legacy project hooks. Claude hooks are not installed;
+Claude uses its tracked background recv. Shared skills are not packaged twice.
+The small `tomlkit` dependency enables safe, comment-preserving trust-key removal.
 `setup --hooks` installs the definitions but does **not** grant Codex hook trust.
 Review new or changed definitions in `/hooks`; it never writes `trusted_hash` or
 enables a trust bypass. Do not assume a fork inherits the parent's bus identity.
@@ -402,11 +415,10 @@ is supported. Identity comes from the actual session ID, not a `source` label.
 Use `bus send --urgent` for a correction, stop instruction, or closely related
 follow-up that changes the recipient's current work, not ordinary progress or
 results. `bus post --urgent --mention uN` requires an actual mention and only
-marks the mentioned recipients' inbox items urgent. Schema 7 persists the flag
+marks the mentioned recipients' inbox items urgent. Schema 8 persists the flag
 in both ledgers and inbox; old records migrate as ordinary. Recv/history/UI show
-`URGENT`. Each sender may mark at most 10 sends/posts per rolling hour across
-both channels; excess messages still send normally with `urgent_downgraded=true`
-and an explanatory receipt. One multi-recipient room post consumes one slot.
+`URGENT`. There is no sender quota. The recipient decides whether to adjust work,
+reply, or carry on as planned; this is not an unconditional interruption order.
 
 For Codex recipients, the next hook may include urgent body text (at most 500
 characters per message, with a truncation marker; at most 2000 characters total).
@@ -417,17 +429,37 @@ tool/prompt hook can notice an interrupt without repeating ordinary hints.
 If no hook was seen
 for 120 seconds, the daemon attempts immediate queue delivery instead, without
 the five-minute delay. Successful HTTP urgent sends signal the worker; the
-30-second scan remains a fallback. Each inbox ID/binding is attempted once across
+30-second scan remains a fallback. Each inbox ID is attempted once across
 hook and queue, separately from the ordinary staircase and without spending a
 step. Further unread reminders use the ordinary rules. Larger urgent batches
 are spread over subsequent hooks/scans. Active recv waits suppress injection.
 
-Injection is **not receipt**: it never claims, ACKs, or clears a message; receive
-it normally before acting. Non-Codex recipients receive the urgent marker only.
+Submission is **not receipt**: it never claims, ACKs, or clears a message.
+`queued` proves queue acceptance, and `hook-returned` proves the server returned
+context, not that the model read it. Main-DB `urgent_deliveries` stores item ID,
+channel, submission time, outcome (`ok/failed/uncertain`), and truncation. A
+crash/timeout is uncertain and does not provoke blind urgent retries.
+After personally reading a full urgent context, the recipient may `bus ack <id>`:
+only their own urgent item with a successful, untruncated submission qualifies.
+This records `ack_method=hook-shown` (agent self-attestation); normal client ACK
+records `recv`. Neither clears reply debt. Truncated context or any attachments
+require recv; attachment-bearing messages omit the shorthand ACK hint and reject
+it with `attachment-requires-recv` so files cannot be silently skipped.
+If not ACKed, recv still includes the full body and an Earlier sent via hook/queue
+annotation, so the agent can avoid duplicate actions without losing full context.
+UI details and history receipts distinguish submission evidence from ACK.
+Non-Codex recipients receive the urgent marker only.
 The queue switch also disables urgent queue wake; immediate urgent hook context,
 like immediate ordinary hook hints, is independent of scheduled-wake preferences.
-The sidecar stores only injected IDs, binding IDs, channel and outcome, never
-urgent bodies. Crash/timeout ambiguity may lose a hint, not the durable message.
+The sidecar stores preferences and reminder scheduling, not urgent receipt facts
+or bodies. Crash/timeout ambiguity may lose a hint, not the durable message.
+
+Codeg-managed Codex contacts should use `bus contacts wake off`: external queue
+may bypass Codeg pause/scheduling or conflict with another app-server thread writer.
+There is no automatic managed-session detection. This switch does not disable
+immediate hooks; disable the bus plugin for that runtime if double ingress is
+unwanted. ACP plugin loading and queue instance routing are deferred validation,
+not guaranteed by the Desktop-only wake experiment.
 
 ### Shared scheduled reminder policy
 
@@ -435,7 +467,7 @@ Immediate new-ID hook hints do not consume the timed reminder allowance.
 For unACKed, unabandoned DM/mention items with no active lease, one shared
 staircase follows: oldest pending item reaches **5 minutes**, then **10 minutes**
 after that reminder, then **10 minutes** after the second. At most **3 counted
-reminders** occur without subsequent bus activity; new messages do not reset it.
+reminders** occur per unread episode; new messages do not reset it.
 The daemon checks every 30 seconds. For steps 1 and 2, a hook request within the
 last **120 seconds** reserves the channel for the next tool/prompt hook; otherwise
 the daemon uses `codex queue`. A shared sidecar transaction prevents the two
@@ -450,12 +482,13 @@ Active recv waits, plus a 5-second grace between wait slices, suppress scheduled
 hints. No extra reminders are added for already-read but unanswered requests:
 Stop/`recv --wait`/`owed` already cover those.
 
-Any bus activity (`contacts.last_seen`, exposed as `last_activity_at`, or
-claimed/ACK timestamps) strictly later than the last reminder resets the steps;
-rebinding also resets them. After activity/rebinding, the first reminder gets a
-fresh five-minute grace: its baseline is the later of oldest pending creation,
-last bus activity, and binding creation. Hook peeks and status inspection never
-refresh bus activity. The old queue watermark, fixed 600-second cooldown, and
+Only fully draining/abandoning the unread episode resets the steps; rebinding
+also resets them. Partial ACK and leased-but-unACKed deliveries do not refill the
+budget, including after lease expiry. New arrivals join an unfinished episode.
+Whoami, sending to others, directory/status queries and hook activity do not reset
+or postpone reminders. The first reminder base is max(oldest pending creation,
+binding creation). Recent hook activity selects the channel only.
+The old queue watermark, fixed 600-second cooldown, and
 single-unanswered-wake gate are no longer used.
 
 Only active Codex contacts participate in scheduled reminders. Queue additionally

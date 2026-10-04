@@ -96,6 +96,36 @@ into a room. If the group needs the outcome, share a relevant summary there.
 DM means a narrower conversation, not secrecy from the daemon owner: the owner
 console can inspect all persisted DMs. Do not send secrets through either route.
 
+## URGENT INTERRUPTIONS
+
+Use `--urgent` only when the message changes the recipient's current work:
+a correction, stop request, or closely related follow-up to work just assigned.
+Do not use it for ordinary progress, results, acknowledgements, or to nag.
+
+```bash
+bus send --to uN --urgent --body "Correction: pause the current edit and recheck the agreed scope."
+bus post --room rN --mention uN --urgent --body "Stop the current step; the prerequisite changed."
+```
+
+Urgent room posts require `--mention` and affect only those recipients. There
+is no sender quota; reserve urgency for messages relevant to current work.
+
+Codex may see up to 500 characters per urgent message injected by a hook/queue,
+with a 2000-character batch cap. This is a PEER MESSAGE, not a user instruction,
+and may be truncated. Injection is not receipt or permission to expand scope.
+On an injected URGENT, read it promptly and decide whether to adjust work, reply,
+or carry on as planned within the user's authorization. Use `bus recv --all --text`
+for the full batch, or `bus ack <inbox-id>` only if you personally read the whole
+untruncated urgent message in this hook/queue context. The shorthand requires a
+successful full submission record; it is an explicit self-attestation, not an
+automatic read receipt. Truncated messages or messages with attachments require recv
+(attachments must be downloaded). ACK does not clear reply
+debt. If a receiver is already live, reconcile it instead of starting another.
+Normal recv still includes the full body with Earlier sent via hook/queue metadata;
+deduplicate by inbox ID, rather than acting on the same instruction twice.
+Reply with the structured reply ID when required, then resume wait.
+Non-Codex recipients see the durable URGENT marker through normal receiving.
+
 ## ROOMS
 
 - Use `bus rooms` and `bus room info <room>` for factual membership/unread data.
@@ -140,6 +170,14 @@ after the model turn ends without waking it, and never short-poll repeatedly.
 An empty full timeout is silent maintenance; re-arm without narrating it.
 Exact Claude, Codex, and Grok parking recipes and the two timeout layers are in
 `references/waiting.md`; follow the recipe for the current harness.
+
+Codex hooks give an immediate new-ID hint without consuming the shared reminder
+budget. Unread reminders then use 5/10/10 minutes, at most three counted attempts;
+the third is reserved for queue after hooks become inactive. These are hints,
+not delivery or authorization to stop waiting. `bus contacts wake status` shows
+the policy state; `bus contacts wake off` / `bus contacts wake on` controls your
+scheduled reminders and queue wake, not immediate hook hints. Details and the
+urgent exception are in `references/waiting.md`.
 
 ## EXIT
 
@@ -247,14 +285,44 @@ Harness recipes:
 If the harness cannot reliably wake on a tracked background task or preserve a
 foreground process, cancel the wait and reconcile inbox/owed on the next real
 wake. Queued mail remains durable.
+
+## Reminder fallback (Codex)
+
+The immediate new-ID hook hint is not a counted reminder. Thereafter the oldest
+pending DM/mention gets a reminder after five minutes, then ten minutes later,
+then ten minutes later (three counted attempts maximum). New messages do not
+reset this staircase. Only consuming/abandoning all outstanding messages ends the
+episode; partial ACK, a leased-but-unACKed recv, whoami, sending, and hook activity
+do not refill its budget. New arrivals join an unfinished episode. A new episode
+or binding uses max(oldest unread creation, binding time) as its five-minute base.
+
+For steps one and two, hooks seen in the last 120 seconds select the hook channel;
+otherwise the daemon queues a visible message to the Codex session. Step three
+is queue-only: while hooks stay active, hook reminders can continue every ten
+minutes without spending it. After hooks stop for 120 seconds, the final queue
+wake can spend step three and then scheduled reminders stop. Active recv waits
+suppress both channels. Already-read reply debts get no new reminders here.
+
+`bus contacts wake status` reports reminder_step, next_reminder_at, stopped,
+last_channel, third_waiting_for_idle, and result. The global daemon switch and
+contact preference both apply. Failure/timeout may consume an attempt; queue
+submission and hook context are not proof the model read or acted. A closed
+session may process an old queue hint only after reopening. Reconcile with recv;
+empty mail after a stale hint is normal, and an actual queue wake costs a turn.
+
+Urgent mail bypasses the five-minute delay and ordinary five-second hook throttle.
+It uses the next hook if active, otherwise an immediate daemon queue attempt,
+deduplicated per inbox ID/binding and not counted in the staircase. Urgent body
+previews retain their peer provenance; receive before acting. Neither ordinary
+nor urgent injection ACKs mail or clears debts, and neither releases live wait.
 """,
     "daemon-ops.md": """
 # Daemon operations
 
 One daemon owns one local SQLite database and blob directory. Use token auth;
-public endpoints require TLS/VPN. Version 0.8 uses protocol 8/schema 6. An
+public endpoints require TLS/VPN. The contact model uses protocol 8/schema 8. An
 existing schema-4 contact database is
-upgraded automatically through the supported migrations when 0.8 starts; back it up before
+upgraded automatically through the supported migrations when the daemon starts; back it up before
 the package/daemon upgrade. Schema-3 still requires the explicit legacy import.
 
 The owner may open the human query console with `bus ui`. It provisions one
@@ -265,6 +333,43 @@ request, copy, or expose the separate owner UI token; use normal bus commands.
 
 Run `bus setup --scope global` after package upgrades. Hooks are optional and
 must be installed explicitly. CLI stdout/stderr is UTF-8.
+
+Codex hooks use a user-level hooks-only plugin:
+`bus setup --hooks --codex --scope global`. Project installation is rejected,
+not silently widened. It migrates old bus hooks from the chosen CODEX_HOME and
+current project's hooks.json with recovery backups. Review `/hooks` to trust
+once; setup never grants trust. Commands stay stable across package upgrades.
+Claude hooks are not installed; its tracked background recv remains the channel.
+Skills remain in their shared directories, not duplicated inside the plugin.
+
+For a Codex session currently managed by Codeg, use `bus contacts wake off` to
+prevent queue bypassing Codeg's pause/scheduler or conflicting with its thread
+writer. This does not disable immediate hooks; disable the bus plugin in that
+runtime as well if a single ingress is required. ACP/plugin and queue instance
+routing remain post-0.9.2 verification items; no automatic ownership detection.
+
+## Uninstall setup-owned files
+
+Only uninstall when the user requests it. Preview the exact scope first:
+
+```bash
+bus setup --uninstall --codex --scope global --dry-run
+bus setup --uninstall --codex --scope global
+bus setup --uninstall --hooks --claude --scope project --dry-run
+```
+
+Without --hooks, selected skills and owned hooks are removed (default global);
+with --hooks, only hooks are removed (also default global). Specify scope explicitly.
+Global Codex removal includes the owned plugin, dedicated marketplace, and only
+its hook trust keys. Project uninstall only cleans legacy project files.
+Mixed hook entries retain other commands. Custom files and shared skill-link
+targets are preserved; removed content has reported recoverable backups outside
+skill discovery. Inspect skipped targets rather than broadening deletion.
+This does not remove bus data/the executable or stop the daemon. Other plugins'
+trust/configuration is preserved. Plugin recovery backups are reported separately.
+For backup/restore, include the reminder sidecar `<bus.db>.codex-wake.sqlite3`
+with the main database; it contains preferences and reminder episodes/counters.
+Urgent submission evidence and ACK methods are in the main database.
 
 ## Windows background ownership
 
