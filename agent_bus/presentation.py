@@ -64,6 +64,11 @@ def format_history(result, *, code=0, verbose=False):
                 evidence = [f"Inbox #{delivery['inbox_id']}"]
                 if delivery.get("acked_at") is not None:
                     evidence.append("ACKed " + _history_time(delivery["acked_at"]))
+                    evidence.append("method=" + str(delivery.get("ack_method") or "recv"))
+                urgent_delivery = delivery.get("urgent_delivery")
+                if urgent_delivery:
+                    evidence.append(f"{urgent_delivery['channel']} submission {urgent_delivery['outcome']} "
+                                    + _history_time(urgent_delivery['submitted_at']))
                 if delivery.get("abandoned_at") is not None:
                     evidence.append("abandoned " + _history_time(delivery["abandoned_at"]))
                 if len(evidence) == 1:
@@ -110,6 +115,12 @@ def _message(message):
              f"({sender or 'no contact'}) | {kind}"]
     if message.get("urgent"):
         lines[0] += " | URGENT"
+    earlier = message.get("urgent_delivery")
+    if earlier and earlier.get("outcome") == "ok":
+        when = _history_time(earlier["submitted_at"])
+        detail = ("earlier submission was a truncated copy; full body below" if earlier["truncated"]
+                  else "same message; do not act on it twice")
+        lines.append(f"Earlier sent to you via {earlier['channel']} at {when} ({detail}).")
     if room is not None or message.get("room_name") is not None:
         lines.append(f"Room: {message.get('room_name') or room} ({room})"
                      + (f" | Post #{post_id}" if post_id is not None else ""))
@@ -153,7 +164,7 @@ def _message(message):
     known = {"id", "kind", "from", "from_contact", "to", "to_contact", "body",
              "created", "dm_id", "in_reply_to", "room", "room_id", "room_name",
              "post_id", "first_post_id", "last_post_id", "post_count", "needs_reply",
-             "reply_hint", "read_hint", "attachments", "note", "delivery", "urgent"}
+             "reply_hint", "read_hint", "attachments", "note", "delivery", "urgent", "urgent_delivery"}
     extra = {key: value for key, value in message.items() if key not in known}
     if extra:
         lines.append("Additional fields: " + _dump(extra))

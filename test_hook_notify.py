@@ -154,6 +154,7 @@ class HookNotifyTests(unittest.TestCase):
         self.assertNotIn("DO_NOT_INJECT_MENTION", first.stdout)
         self.assertIn("not from the user", first.stdout)
         self.assertIn("It stays unread", first.stdout)
+        self.assertIn('bus ack 20', first.stdout)
         # Within the ordinary 5-second throttle a new urgent item still injects.
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE inbox_items SET urgent=1 WHERE id=21")
@@ -163,7 +164,25 @@ class HookNotifyTests(unittest.TestCase):
         self.assertEqual(self.call().stdout, "")
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE inbox_items SET urgent=0 WHERE id=21")
+            records = conn.execute('SELECT item_id,outcome FROM urgent_deliveries ORDER BY item_id').fetchall()
+            self.assertEqual(records, [(20, 'ok'), (21, 'ok')])
+            conn.execute('DELETE FROM urgent_deliveries')  # Compare all other facts unchanged.
         self.assertEqual(self.snapshot(), before)
+
+    def test_remote_shorthand_ack_uses_submission_evidence_without_consuming_other_mail(self):
+        self.server.max_request_bytes = 1024 * 1024
+        self.server.command_timeout = 10
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
+            conn.execute('UPDATE inbox_items SET urgent=1 WHERE id=20')
+        self.assertIn('URGENT message #20', self.call().stdout)
+        response = subprocess.run([sys.executable, BUS, 'ack', '20', '--session', 'test01-session'],
+                                  env=self.env, capture_output=True, text=True, encoding='utf-8', timeout=10)
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        self.assertEqual(json.loads(response.stdout)['ack_method'], 'hook-shown')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertIsNotNone(conn.execute('SELECT acked_at FROM inbox_items WHERE id=20').fetchone()[0])
+            self.assertIsNone(conn.execute('SELECT acked_at FROM inbox_items WHERE id=21').fetchone()[0])
 
     def test_parallel_project_global_duplicates_emit_at_most_once(self):
         processes = [subprocess.Popen([sys.executable, BUS, "hook-context", "--event", "tool"],

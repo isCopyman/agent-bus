@@ -332,6 +332,9 @@ def _message(conn, row, attachments):
                              (row["id"],)).fetchone()
         result["delivery"] = ({"inbox_id": inbox["id"], "acked_at": inbox["acked_at"],
                                "abandoned_at": inbox["abandoned_at"]} if inbox else None)
+        if inbox:
+            from .urgent import receipt_evidence
+            result["delivery"].update(receipt_evidence(conn, inbox["id"]))
     else:
         room = conn.execute("SELECT name,archived_at FROM rooms WHERE id=?", (row["room_id"],)).fetchone()
         result["room"] = {"room": f"r{row['room_id']}", "name": room["name"],

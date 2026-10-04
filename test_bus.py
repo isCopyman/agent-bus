@@ -566,6 +566,8 @@ def test_owner_query_model(tmp):
           and room_hits["messages"][0]["mentions"] == [{
               "contact": "u2", "needs_reply": True, "replied": False,
               "delivery": "acked", "attempts": 1,
+              "acked_at": room_hits["messages"][0]["mentions"][0]["acked_at"],
+              "ack_method": "recv", "urgent_delivery": None,
           }]
           and room_hits["messages"][0]["reply_count"] == 0
           and room_hits["messages"][0]["discussion_reply_count"] == 1
@@ -799,7 +801,7 @@ def test_schema6_in_place_migration(tmp):
         )
         conn.commit()
         check("schema 4 upgrades through schema 6 with duplicate original role names",
-              version == 7 and [row["display_name"] for row in contacts] == ["worker", "worker"]
+              version == 8 and [row["display_name"] for row in contacts] == ["worker", "worker"]
               and all(row["name_source"] == "manual" for row in contacts))
         check("schema 6 keeps partial room names and backfills the durable DM ledger",
               "WHERE archived_at IS NULL" in index_sql and dm["body"] == "schema four message"

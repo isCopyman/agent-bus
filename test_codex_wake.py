@@ -186,7 +186,7 @@ class CodexWakeTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 3)
         self.assertTrue(self.preference("status")["stopped"])
 
-    def test_activity_or_ack_or_recv_resets_but_equal_time_does_not(self):
+    def test_activity_partial_ack_and_lease_never_reset_budget(self):
         for activity in ("last_seen", "acked_at", "claimed_at"):
             with self.subTest(activity=activity):
                 # Independent fixture for each source of response evidence.
@@ -202,13 +202,33 @@ class CodexWakeTests(unittest.TestCase):
                 self.execute(f"UPDATE {table} SET {activity}=1000 WHERE id=1")
                 self.assertEqual(self.preference("status")["reminder_step"], 1)
                 self.execute(f"UPDATE {table} SET {activity}=1001 WHERE id=1")
-                self.assertEqual(self.preference("status")["reminder_step"], 0)
+                self.assertEqual(self.preference("status")["reminder_step"], 1)
                 before = len(self.calls())
                 self.worker.tick(1300)
                 self.assertEqual(len(self.calls()), before)
-                self.worker.tick(1301)
+                self.worker.tick(1600)
                 self.assertEqual(len(self.calls()), before + 1)
-                self.assertEqual(self.preference("status", now=1301)["reminder_step"], 1)
+                self.assertEqual(self.preference("status", now=1600)["reminder_step"], 2)
+
+    def test_only_drained_episode_resets_even_between_scans(self):
+        self.add(1)
+        self.worker.tick(1000)
+        self.execute('UPDATE inbox_items SET acked_at=1001 WHERE id=1')
+        self.add(2, age=-2)
+        self.assertEqual(self.preference('status', now=1002)['reminder_step'], 0)
+        self.worker.tick(1301)
+        self.assertEqual(len(self.calls()), 1)
+        self.worker.tick(1302)
+        self.assertEqual(self.status()['step'], 1)
+
+    def test_arrival_before_episode_drains_keeps_budget(self):
+        self.add(1)
+        self.worker.tick(1000)
+        self.add(2, age=-1)
+        self.execute('UPDATE inbox_items SET acked_at=1002 WHERE id=1')
+        self.worker.tick(1301)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.status()['step'], 1)
 
     def test_active_hook_selects_hook_instead_of_queue_and_shares_steps(self):
         self.add(1)

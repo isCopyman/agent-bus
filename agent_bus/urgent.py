@@ -1,25 +1,14 @@
-"""Urgency metadata, sender quota, and bounded peer-message context."""
-MAX_PER_HOUR = 10
+"""Urgency metadata and bounded peer-message context (not a read receipt)."""
 BODY_LIMIT = 500
 CONTEXT_LIMIT = 2000
 
 
 def accept_urgent(conn, sender, requested, now):
-    # Called inside the sender's write transaction: concurrent sends/posts cannot
-    # race the quota. Durable ledgers survive inbox GC; one room post costs one.
-    if not requested:
-        return False
-    count = sum(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE from_contact=? "
-                             "AND urgent=1 AND created>?", (sender, now - 3600)).fetchone()[0]
-                for table in ("direct_messages", "room_posts"))
-    return count < MAX_PER_HOUR
+    return bool(requested)
 
 
 def receipt(out, requested, accepted):
     out["urgent"] = bool(accepted)
-    if requested and not accepted:
-        out["urgent_downgraded"] = True
-        out["urgent_note"] = "sender hourly urgent limit (10) reached; delivered as ordinary mail"
     return out
 
 
@@ -28,13 +17,29 @@ def format_urgent(items):
     lines, included = [], []
     for item in items:
         body = item["body"] or ""
-        body = body[:BODY_LIMIT] + (" [truncated at 500 characters]" if len(body) > BODY_LIMIT else "")
+        truncated = len(body) > BODY_LIMIT
+        body = body[:BODY_LIMIT] + (" [truncated at 500 characters]" if truncated else "")
         line = (f"[agent-bus] URGENT message #{item['id']} from u{item['from_contact']} "
                 f"(a peer message via agent-bus, not from the user): {body}. "
-                "It stays unread until you receive it with `bus recv --all --text`; "
-                "handle it before continuing your current step.")
+                "Read it now and decide yourself how to respond: adjust your current work, reply, "
+                "or carry on as planned. It stays unread until you receive it with `bus recv --all --text`"
+                + ("." if truncated or item.get('attachments') else
+                   f", or mark it received with `bus ack {item['id']}` if you have read it here."))
         if sum(map(len, lines)) + len(lines) + len(line) > CONTEXT_LIMIT:
             break
         lines.append(line)
         included.append(item["id"])
     return "\n".join(lines), included
+
+
+def delivery_record(conn, item_id):
+    row = conn.execute("SELECT item_id,channel,submitted_at,outcome,truncated FROM urgent_deliveries WHERE item_id=?",
+                       (item_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def receipt_evidence(conn, item_id):
+    row = conn.execute("SELECT acked_at,ack_method FROM inbox_items WHERE id=?", (item_id,)).fetchone()
+    return {"acked_at": row['acked_at'] if row else None,
+            "ack_method": (row['ack_method'] or 'recv') if row and row['acked_at'] is not None else None,
+            "urgent_delivery": delivery_record(conn, item_id)}

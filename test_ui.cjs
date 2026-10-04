@@ -4,6 +4,16 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
+test('submission facts do not claim read until explicit ACK', () => {
+  const h = harness();
+  const pending = h.run(`submissionFacts({urgent_delivery:{channel:'queue',submitted_at:1000,outcome:'ok',truncated:0}})`);
+  assert.match(pending, /queue 已提交/);
+  assert.match(pending, /不代表已读/);
+  assert.doesNotMatch(pending, /显式确认已读/);
+  assert.match(h.run(`submissionFacts({ack_method:'hook-shown'})`), /显式确认已读/);
+  assert.match(h.run(`submissionFacts({urgent_delivery:{channel:'hook',submitted_at:1000,outcome:'uncertain',truncated:1}})`), /结果不确定.*正文截断/);
+});
+
 function harness() {
   class Element {
     constructor() {

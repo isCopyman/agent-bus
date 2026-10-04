@@ -858,6 +858,17 @@ function findLoaded(kind, id) {
     || state.context.find((item) => item.kind === kind && item.id === id);
 }
 
+function submissionFacts(item) {
+  const sent = item.urgent_delivery;
+  const facts = [];
+  if (sent) {
+    const status = { ok: "已提交", failed: "提交失败", uncertain: "提交结果不确定" }[sent.outcome] || sent.outcome;
+    facts.push(`${sent.channel} ${status} · ${new Date(sent.submitted_at * 1000).toLocaleTimeString()}${sent.truncated ? " · 正文截断" : ""}（不代表已读）`);
+  }
+  if (item.ack_method) facts.push(item.ack_method === "hook-shown" ? "agent 显式确认已读（hook-shown）" : "recv 已收取");
+  return facts.join("；");
+}
+
 function mentionStatus(mention) {
   if (mention.needs_reply && mention.replied) return { text: "已回复", cls: "done" };
   const delivery = mention.delivery ? DELIVERY[mention.delivery] || mention.delivery : null;
@@ -893,12 +904,14 @@ function receiptsNode(item) {
       const node = make("span", `receipt ${status.cls}`);
       node.append(make("span", "receipt-who", `@${displayName(mention.contact, room)}`), make("span", "receipt-state", status.text));
       node.title = `${mention.contact}${mention.needs_reply ? " · 跟踪回复" : ""}${mention.attempts > 1 ? ` · 投递 ${mention.attempts} 次` : ""}`;
+      if (submissionFacts(mention)) node.title += " · " + submissionFacts(mention);
       receipts.append(node);
     });
   } else {
     const delivery = item.delivery ? DELIVERY[item.delivery] || item.delivery : "投递记录已清理";
     const node = make("span", `receipt ${item.delivery === "abandoned" ? "danger" : item.delivery === "acked" || !item.delivery ? "" : "pending"}`);
     node.append(make("span", "receipt-who", `→ ${item.to || item.to_contact}`), make("span", "receipt-state", delivery));
+    node.title = submissionFacts(item);
     receipts.append(node);
     if (item.needs_reply) {
       receipts.append(make("span", `receipt-summary ${item.replied ? "done" : "owed"}`, item.replied ? "已回复" : "等对方回复"));
@@ -1073,10 +1086,11 @@ function renderDrawer() {
         const name = make("span", "receipt-row-who");
         name.append(make("strong", "", displayName(mention.contact, room)), addressNode(mention.contact));
         row.append(name, make("span", "receipt-row-ask", mention.needs_reply ? "跟踪回复" : "仅通知"), make("span", `chip ${status.cls}`, status.text));
+        if (submissionFacts(mention)) row.append(make("span", "detail-note", submissionFacts(mention)));
         list.append(row);
       });
       section.append(list);
-      section.append(make("p", "detail-note", "“已收取”指对方的 recv 拿到了这条通知；它不代表对方已经读懂或开始处理。"));
+      section.append(make("p", "detail-note", "“已收取”指 recv 拿到了通知，或 agent 显式 ACK 自述已读；不代表开始处理。hook/queue 提交是另一条独立事实。"));
     }
     if (item.discussion_reply_count) section.append(make("p", "detail-note", `共有 ${item.discussion_reply_count} 条消息引用了它（包括不在通知名单里的人）。`));
     body.append(section);
@@ -1088,6 +1102,7 @@ function renderDrawer() {
       ["发给", `${item.to || "—"} · ${item.to_contact || "—"}`],
       ["收取", item.delivery ? DELIVERY[item.delivery] || item.delivery : "投递记录已清理（消息本身永久保存）"],
       ["回复", item.needs_reply ? (item.replied ? "对方已回复" : "等对方回复") : "未跟踪回复"],
+      ...(submissionFacts(item) ? [["提交与确认", submissionFacts(item)]] : []),
       ...(item.attempts > 1 ? [["投递次数", String(item.attempts)]] : []),
     ].forEach(([key, value]) => facts.append(make("dt", "", key), make("dd", "", value)));
     section.append(facts);

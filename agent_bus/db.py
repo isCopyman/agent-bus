@@ -7,7 +7,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class SchemaError(RuntimeError):
@@ -77,6 +77,9 @@ def _init_schema(conn):
     if ver == 6:
         _repair_schema6_rooms(conn)
         _migrate_v6_to_v7(conn)
+        ver = 7
+    if ver == 7:
+        _migrate_v7_to_v8(conn)
         return
     legacy_tables = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
@@ -228,6 +231,23 @@ def _init_schema(conn):
     conn.execute("PRAGMA user_version = 6")
     conn.commit()
     _migrate_v6_to_v7(conn)
+    _migrate_v7_to_v8(conn)
+
+
+def _migrate_v7_to_v8(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] == 7:
+            conn.execute("ALTER TABLE inbox_items ADD COLUMN ack_method TEXT")
+            conn.execute("CREATE TABLE urgent_deliveries (item_id INTEGER PRIMARY KEY REFERENCES inbox_items(id) "
+                         "ON DELETE CASCADE,channel TEXT NOT NULL CHECK(channel IN ('hook','queue')),"
+                         "submitted_at REAL NOT NULL,outcome TEXT NOT NULL CHECK(outcome IN ('ok','failed','uncertain')),"
+                         "truncated INTEGER NOT NULL CHECK(truncated IN (0,1)))")
+            conn.execute("PRAGMA user_version=8")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _migrate_v6_to_v7(conn):

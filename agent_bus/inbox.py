@@ -83,6 +83,10 @@ def _item_dict(conn, row, project=None):
                                 "ack_hint": f"bus ack {row['id']} --attempt {int(row['attempts'] or 0)}"})
     if row["acked_at"] is not None:
         out["delivery"]["acked_at"] = row["acked_at"]
+        out["delivery"]["ack_method"] = row["ack_method"] or "recv"
+    if row["urgent"]:
+        from .urgent import delivery_record
+        out["urgent_delivery"] = delivery_record(conn, row["id"])
     if row["abandoned_at"] is not None:
         out["delivery"]["abandoned_at"] = row["abandoned_at"]
     return out
@@ -365,8 +369,34 @@ def cmd_ack(conn, args):
         conn.rollback()
         return legacy_error
     t = _now()
+    if args.attempt is None:
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute('SELECT 1 FROM contact_bindings WHERE id=? AND released_at IS NULL',
+                            (actor['binding_id'],)).fetchone():
+            conn.rollback()
+            return {'ok': False, 'error': 'session-released'}
+        row = conn.execute("SELECT * FROM inbox_items WHERE id=? AND to_contact=?",
+                           (args.msgid, actor["contact_id"])).fetchone()
+        from .urgent import delivery_record
+        sent = delivery_record(conn, args.msgid) if row else None
+        reason = ("unknown-message" if row is None else
+                  "already-acked" if row["acked_at"] is not None else
+                  "abandoned" if row["abandoned_at"] is not None else
+                  "not-urgent" if not row["urgent"] else
+                  "attachment-requires-recv" if row["attachments"] and json.loads(row["attachments"]) else
+                  "not-shown" if not sent or sent["outcome"] != "ok" else
+                  "truncated" if sent["truncated"] else None)
+        if reason:
+            conn.rollback()
+            return {"ok": False, "error": reason, "msgid": args.msgid}
+        conn.execute("UPDATE inbox_items SET acked_at=?,lease_until=NULL,ack_method='hook-shown' WHERE id=?",
+                     (t, args.msgid))
+        conn.commit()
+        return {"ok": True, "msgid": args.msgid, "acked_at": t, "ack_method": "hook-shown",
+                "meaning": "agent explicitly attests reading the full urgent context; reply obligations remain"}
     cur = conn.execute(
-        "UPDATE inbox_items SET acked_at=?,lease_until=NULL WHERE id=? AND to_contact=? "
+        "UPDATE inbox_items SET acked_at=?,lease_until=NULL,ack_method='recv' WHERE id=? AND to_contact=? "
         "AND attempts=? AND acked_at IS NULL AND abandoned_at IS NULL "
         "AND claimed_at IS NOT NULL",
         (t, args.msgid, actor["contact_id"], args.attempt),

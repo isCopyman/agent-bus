@@ -193,7 +193,9 @@ def _decorate(conn, rows):
             f"AND latest.to_contact=pm.contact_id ORDER BY latest.id DESC LIMIT 1) "
             f"WHERE pm.post_id IN ({marks}) ORDER BY pm.contact_id", tuple(post_ids)
         ):
+            from .urgent import receipt_evidence
             mentions.setdefault(row["post_id"], []).append({
+                **receipt_evidence(conn, row["inbox_id"]),
                 "contact": f"u{row['contact_id']}",
                 "needs_reply": bool(row["needs_reply"]),
                 "replied": bool(row["replied"]),
@@ -219,7 +221,9 @@ def _decorate(conn, rows):
         if row["reply_to"] is not None:
             item["reply_to"] = row["reply_to"]
         if row["kind"] == "dm":
+            from .urgent import receipt_evidence
             item.update({
+                **receipt_evidence(conn, row["inbox_id"]),
                 "to_contact": f"u{row['to_contact']}" if row["to_contact"] else None,
                 "to": recipient["display_name"] if recipient else None,
                 "inbox_id": row["inbox_id"],
