@@ -133,6 +133,11 @@ def cmd_setup_hooks(args):
 def cmd_setup(args):
     from .skill import REFERENCE_MD, SKILL_MD
 
+    if getattr(args, "uninstall", False):
+        from .uninstall import cmd_uninstall
+        return cmd_uninstall(args)
+    if getattr(args, "dry_run", False):
+        return {"ok": False, "error": "dry-run-requires-uninstall"}
     if args.hooks:
         return cmd_setup_hooks(args)
     scope = args.scope or "global"

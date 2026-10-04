@@ -340,6 +340,27 @@ bus setup --hooks --scope project
 bus setup --hooks --scope global
 ```
 
+Preview uninstall before applying it:
+
+```bash
+bus setup --uninstall --codex --scope global --dry-run
+bus setup --uninstall --codex --scope global
+bus setup --uninstall --hooks --claude --scope project --dry-run
+```
+
+Without `--hooks`, uninstall removes the selected harnesses' installed skills
+and owned hooks (default global scope); `--hooks` removes only hooks (default
+project scope). Explicit `--scope project|global` avoids ambiguity. Only commands
+starting with the complete `bus hook-context` command are removed; mixed entries
+keep other hooks and metadata. Unknown skill directories and custom files remain.
+Skill links/junctions are removed as links, never by deleting their shared target;
+linked ancestor directories or hook configuration are conservatively skipped.
+Removed files/links and the previous hook JSON are recoverable under the reported
+`.agent-bus-uninstall-backups/<run>/` paths. Repeated uninstall is a no-op. This
+does not uninstall the executable, revoke hook trust, delete bus data, or stop the
+daemon. Custom skill roots can be selected with `--skill-path`; only directories
+named `agent-bus` with recognizable generated skill content are eligible.
+
 SessionStart identifies already-bound contacts and shows factual inbox/room
 counts; it never auto-enrols. Stop surfaces structured reply debt once per stop
 chain. Messaging and lifecycle correctness do not depend on hook delivery.
