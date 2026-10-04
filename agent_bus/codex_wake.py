@@ -16,12 +16,13 @@ import uuid
 from pathlib import Path
 
 from .hook_notify import inbox_summary
-from .codex_rollout import RolloutReader, pending_queue, reserve_queue, finish_queue, marked
 
 MIN_AGE = 300.0
 REMINDER_INTERVAL = 600.0
 MAX_REMINDERS = 3
-HOOK_ACTIVE_WINDOW = 120.0
+HOOK_WINDOW = 120.0
+PRIORITY_HOOK_WINDOW = 30.0
+MAX_PRIORITY_ATTEMPTS = 3
 QUEUE_TIMEOUT = 10.0
 SCAN_INTERVAL = 30.0
 WAIT_GRACE = 5.0
@@ -44,8 +45,7 @@ def open_state(db_path, *, timeout=1.0):
 
 def _init_state(conn):
     conn.execute("BEGIN IMMEDIATE")
-    conn.execute('CREATE TABLE IF NOT EXISTS queue_pending (contact_id INTEGER PRIMARY KEY, binding_id INTEGER NOT NULL, '
-                 'marker TEXT NOT NULL, submitted_at REAL NOT NULL, result TEXT NOT NULL)')
+    conn.execute('CREATE TABLE IF NOT EXISTS priority_attempts (item_id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL)')
     existing = conn.execute("SELECT 1 FROM sqlite_master WHERE name='reminders' AND type='table'").fetchone()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS preferences (
@@ -55,12 +55,10 @@ def _init_state(conn):
         CREATE TABLE IF NOT EXISTS reminders (
             contact_id INTEGER PRIMARY KEY, binding_id INTEGER NOT NULL,
             step INTEGER NOT NULL DEFAULT 0, reminded_at REAL,
-            hook_seen_at REAL, extra_hook_at REAL, channel TEXT, result TEXT,
+            hook_seen_at REAL, channel TEXT, result TEXT,
             attempts INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
             queued INTEGER NOT NULL DEFAULT 0)
     """)
-    if "extra_hook_at" not in {row[1] for row in conn.execute("PRAGMA table_info(reminders)")}:
-        conn.execute("ALTER TABLE reminders ADD COLUMN extra_hook_at REAL")
     if "episode_ids" not in {row[1] for row in conn.execute("PRAGMA table_info(reminders)")}:
         conn.execute("ALTER TABLE reminders ADD COLUMN episode_ids TEXT")
     if not existing and conn.execute("SELECT 1 FROM sqlite_master WHERE name='attempts' AND type='table'").fetchone():
@@ -86,7 +84,7 @@ def reminder_view(conn, actor, saved, now):
     contact, binding = actor["contact_id"], actor["binding_id"]
     state = dict(saved) if saved and saved["binding_id"] == binding else {
         "contact_id": contact, "binding_id": binding, "step": 0, "reminded_at": None,
-        "hook_seen_at": None, "extra_hook_at": None, "channel": None, "result": None,
+        "hook_seen_at": None, "channel": None, "result": None,
         "attempts": 0, "failures": 0, "queued": 0, "episode_ids": None}
     # Leased bytes are not consumed until ACK; lease expiry must not buy a new budget.
     unread = conn.execute("SELECT id,created FROM inbox_items WHERE to_contact=? AND kind IN ('dm','mention') "
@@ -102,7 +100,7 @@ def reminder_view(conn, actor, saved, now):
                                              (contact,)) if row['id'] in prior_ids), default=0)
         reset = not unread or min(row['created'] for row in unread) >= ended
     if reset:
-        state.update(step=0, reminded_at=None, extra_hook_at=None, channel=None, result=None)
+        state.update(step=0, reminded_at=None, channel=None, result=None)
     state["episode_ids"] = json.dumps(sorted(current_ids))
     batch = pending_batch(conn, contact, now)
     next_at = None
@@ -129,41 +127,29 @@ def claim_reminder(server, conn, state_db, actor, now, channel):
         if channel == "hook":
             state["hook_seen_at"] = now
         pref = state_db.execute("SELECT enabled FROM preferences WHERE contact_id=?", (contact,)).fetchone()
-        recent_hook = state["hook_seen_at"] is not None and now - state["hook_seen_at"] < HOOK_ACTIVE_WINDOW
         allowed = (not stopped and next_at is not None and now >= next_at
                    and (not pref or pref[0]) and not waiting(server, contact, now)
                    and getattr(server, "codex_wake_enabled", False)
-                   and (channel == "hook" or not recent_hook))
-        extra_hook = allowed and channel == "hook" and state["step"] == MAX_REMINDERS - 1
-        if extra_hook:
-            allowed = state["extra_hook_at"] is None  # At most one extra hint per unread episode.
-        queue_marker = reserve_queue(state_db, actor, now) if allowed and channel == 'queue' else None
-        if allowed and channel == 'queue' and not queue_marker:
-            allowed = False
-        if allowed and extra_hook:
-            state.update(extra_hook_at=now, channel="hook", result="reserved")
-        elif allowed:
+                   and (channel == "hook" or now >= next_at + HOOK_WINDOW))
+        if allowed:
             state.update(step=state["step"] + 1, reminded_at=now, channel=channel,
                          result="reserved", attempts=state["attempts"] + 1)
         state_db.execute("INSERT OR REPLACE INTO reminders "
-                         "(contact_id,binding_id,step,reminded_at,hook_seen_at,extra_hook_at,channel,result,attempts,failures,queued,episode_ids) "
-                         "VALUES(:contact_id,:binding_id,:step,:reminded_at,:hook_seen_at,:extra_hook_at,:channel,:result,:attempts,:failures,:queued,:episode_ids)", state)
+                         "(contact_id,binding_id,step,reminded_at,hook_seen_at,channel,result,attempts,failures,queued,episode_ids) "
+                         "VALUES(:contact_id,:binding_id,:step,:reminded_at,:hook_seen_at,:channel,:result,:attempts,:failures,:queued,:episode_ids)", state)
         state_db.commit()
         return {"contact": contact, "binding": actor["binding_id"], "at": now,
-                "step": state["step"], "batch": batch, "extra_hook": extra_hook,
-                "queue_marker": queue_marker} if allowed else None
+                "step": state["step"], "batch": batch} if allowed else None
     except Exception:
         state_db.rollback()
         raise
 
 
 def finish_reminder(state, ticket, outcome):
-    timestamp = "extra_hook_at" if ticket["extra_hook"] else "reminded_at"
     state.execute("UPDATE reminders SET result=?,failures=failures+?,queued=queued+? "
-                  f"WHERE contact_id=? AND binding_id=? AND {timestamp}=? AND step=?",
+                  "WHERE contact_id=? AND binding_id=? AND reminded_at=? AND step=?",
                   (outcome, int(outcome not in ("queued", "hook-returned", "suppressed")),
                    int(outcome == "queued"), ticket["contact"], ticket["binding"], ticket["at"], ticket["step"]))
-    finish_queue(state, ticket, outcome)
     state.commit()
 
 
@@ -183,19 +169,32 @@ def claim_urgent(server, conn, state, actor, now, channel):
     try:
         if channel == "hook":
             record_hook_activity(state, actor, now)
-        recent = state.execute("SELECT hook_seen_at FROM reminders WHERE contact_id=?", (contact,)).fetchone()
         pref = state.execute("SELECT enabled FROM preferences WHERE contact_id=?", (contact,)).fetchone()
         if waiting(server, contact, now) or (channel == "queue" and (
-                not getattr(server, "codex_wake_enabled", False) or (pref and not pref[0]) or
-                (recent and recent[0] is not None and now - recent[0] < HOOK_ACTIVE_WINDOW))):
+                not getattr(server, "codex_wake_enabled", False) or (pref and not pref[0]))):
             state.commit()
             return None
         predicate = ("to_contact=? AND urgent=1 AND kind IN ('dm','mention') "
                      "AND acked_at IS NULL AND abandoned_at IS NULL AND (lease_until IS NULL OR lease_until<=?) "
                      "AND NOT EXISTS(SELECT 1 FROM urgent_deliveries d WHERE d.item_id=inbox_items.id AND d.outcome!='failed')")
+        def candidates():
+            selected = []
+            rows = conn.execute("SELECT id,from_contact,substr(body,1,501) body,attachments,created,"
+                                "(SELECT submitted_at FROM urgent_deliveries d WHERE d.item_id=inbox_items.id) attempted_at "
+                                "FROM inbox_items WHERE " + predicate + " ORDER BY id", (contact, now))
+            for row in rows:
+                count = state.execute('SELECT attempts FROM priority_attempts WHERE item_id=?', (row['id'],)).fetchone()
+                attempts = count[0] if count else int(row['attempted_at'] is not None)
+                base = max(row['created'], actor['bound_at'], row['attempted_at'] or 0)
+                if attempts >= MAX_PRIORITY_ATTEMPTS or (channel == 'queue' and now < base + PRIORITY_HOOK_WINDOW):
+                    continue
+                selected.append({**dict(row), 'attempts': attempts})
+                if len(selected) >= 20:
+                    break
+            return selected
         # Most hooks have nothing to submit: never contend for a main-DB write
         # lock merely to discover that fact. Recheck under the lock before claim.
-        if not conn.execute('SELECT 1 FROM inbox_items WHERE ' + predicate + ' LIMIT 1', (contact, now)).fetchone():
+        if not candidates():
             state.commit()
             return None
         conn.execute("BEGIN IMMEDIATE")
@@ -205,26 +204,21 @@ def claim_urgent(server, conn, state, actor, now, channel):
             conn.rollback()
             state.commit()
             return None
-        items = [dict(row) for row in conn.execute(
-            "SELECT id,from_contact,substr(body,1,501) body,attachments FROM inbox_items "
-            "WHERE " + predicate + " ORDER BY id LIMIT 20",
-            (contact, now))]
-        text, ids = format_urgent(items, context_limit=1960 if channel == 'queue' else 2000)
-        queue_marker = reserve_queue(state, actor, now) if ids and channel == 'queue' else None
-        if ids and channel == 'queue' and not queue_marker:
-            conn.rollback()
-            state.commit()
-            return None
+        items = candidates()
+        text, ids = format_urgent(items)
         from .urgent import BODY_LIMIT
         conn.executemany("INSERT INTO urgent_deliveries VALUES(?,?,?,'uncertain',?) "
                          "ON CONFLICT(item_id) DO UPDATE SET channel=excluded.channel,submitted_at=excluded.submitted_at,"
                          "outcome=excluded.outcome,truncated=excluded.truncated WHERE urgent_deliveries.outcome='failed'",
                          [(item['id'], channel, now, int(len(item['body']) > BODY_LIMIT))
                           for item in items if item['id'] in ids])
-        conn.commit()
+        state.executemany('INSERT OR REPLACE INTO priority_attempts VALUES(?,?)',
+                          [(item['id'], item['attempts'] + 1) for item in items if item['id'] in ids])
+        # Reserve attempts durably first. A crash may suppress a hint, never buy
+        # extra retries; inbox delivery is independently reliable via recv.
         state.commit()
-        return {"contact": contact, "binding": binding, "ids": ids, "text": text,
-                "queue_marker": queue_marker} if ids else None
+        conn.commit()
+        return {"contact": contact, "binding": binding, "ids": ids, "text": text} if ids else None
     except Exception:
         conn.rollback()
         state.rollback()
@@ -297,13 +291,14 @@ def cmd_preference(conn, args):
                             (actor["contact_id"],)).fetchone()
         saved = state.execute("SELECT * FROM reminders WHERE contact_id=?", (actor["contact_id"],)).fetchone()
         view, batch, next_at, stopped = reminder_view(conn, actor, saved, time.time())
+        phase = ('stopped' if stopped else 'idle' if next_at is None else
+                 'scheduled' if time.time() < next_at else
+                 'waiting-hook' if time.time() < next_at + HOOK_WINDOW else 'queue-ready')
         return {"ok": True, "contact": f"u{actor['contact_id']}",
                 "codex_wake_enabled": bool(row[0]) if row else True,
                 "reminder_step": view["step"], "max_reminders": MAX_REMINDERS,
                 "next_reminder_at": next_at, "stopped": stopped, "last_channel": view["channel"],
-                "third_waiting_for_idle": (view["step"] == MAX_REMINDERS - 1 and next_at is not None
-                    and time.time() >= next_at and view["hook_seen_at"] is not None
-                    and time.time() - view["hook_seen_at"] < HOOK_ACTIVE_WINDOW),
+                "queue_after": next_at + HOOK_WINDOW if next_at is not None else None, "phase": phase,
                 "result": view["result"], "attempts": view["attempts"], "failures": view["failures"],
                 "note": "contact preference; daemon global switch and Codex availability also apply"}
     finally:
@@ -368,7 +363,6 @@ class WakeWorker:
     def __init__(self, server, *, command=None):
         self.server = server
         self.command = command
-        self.rollouts = getattr(server, 'codex_rollouts', None) or RolloutReader()
         self.stop_event = threading.Event()
         self.trigger_event = threading.Event()
         self.thread = None
@@ -414,20 +408,14 @@ class WakeWorker:
                 if self.stop_event.is_set():
                     break
                 contact, binding = actor["contact_id"], actor["binding_id"]
-                actor = dict(actor)
-                actor['_queue_observation'] = self.rollouts.observe(actor['credential'], now)
-                if actor['_queue_observation']['busy'] or pending_queue(state, actor, actor['_queue_observation']):
-                    continue  # Busy/in-flight is not a spent reminder or urgent attempt.
                 urgent = claim_urgent(self.server, conn, state, actor, now, "queue")
                 if urgent:
                     current = conn.execute("SELECT 1 FROM contact_bindings WHERE id=? AND released_at IS NULL",
                                            (binding,)).fetchone()
-                    outcome = (queue_hint(actor["credential"], marked(urgent["text"], urgent['queue_marker']), command=self.command)
+                    outcome = (queue_hint(actor["credential"], urgent["text"], command=self.command)
                                if current and not waiting(self.server, contact, now) and not self.stop_event.is_set()
                                else "suppressed")
                     finish_urgent(conn, urgent, outcome)
-                    finish_queue(state, urgent, outcome)
-                    state.commit()
                     continue  # Immediate urgent delivery never consumes a scheduled step.
                 ticket = claim_reminder(self.server, conn, state, actor, now, "queue")
                 if not ticket:
@@ -444,8 +432,7 @@ class WakeWorker:
                         or (pref and not pref[0]) or self.stop_event.is_set()):
                     outcome = "suppressed"
                 else:
-                    outcome = queue_hint(actor["credential"], marked(queue_message(fresh, ticket["step"], now),
-                                                                   ticket['queue_marker']), command=self.command)
+                    outcome = queue_hint(actor["credential"], queue_message(fresh, ticket["step"], now), command=self.command)
                 finish_reminder(state, ticket, outcome)
         finally:
             if state:

@@ -175,8 +175,8 @@ Exact Claude, Codex, and Grok parking recipes and the two timeout layers are in
 `references/waiting.md`; follow the recipe for the current harness.
 
 Codex hooks give an immediate new-ID hint without consuming the shared reminder
-budget. Unread reminders then use 5/10/10 minutes, at most three counted attempts;
-the third is reserved for queue after hooks become inactive. These are hints,
+budget. Unread reminders use 5/10/10 minutes, at most three counted attempts.
+Each due reminder first allows a two-minute hook window, then queue fallback. These are hints,
 not delivery or authorization to stop waiting. `bus contacts wake status` shows
 the policy state; `bus contacts wake off` / `bus contacts wake on` controls your
 scheduled reminders and queue wake, not immediate hook hints. Details and the
@@ -299,32 +299,33 @@ episode; partial ACK, a leased-but-unACKed recv, whoami, sending, and hook activ
 do not refill its budget. New arrivals join an unfinished episode. A new episode
 or binding uses max(oldest unread creation, binding time) as its five-minute base.
 
-For steps one and two, hooks seen in the last 120 seconds select the hook channel;
-otherwise the daemon queues a visible message to the Codex session. Step three
-is queue-only: while hooks stay active, at most ONE extra hook reminder is allowed
-after ten minutes, without spending it. After hooks stop for 120 seconds, the final queue
-wake can spend step three and then scheduled reminders stop. Active recv waits
-suppress both channels. Already-read reply debts get no new reminders here.
-There are at most three counted steps plus one extra hook per episode; this does
-not include new-ID hints or priority body submissions.
+Each due reminder allows a 120-second window for an eligible tool/prompt hook.
+After that, queue may claim it; a late hook may also win, but each step is claimed
+once. All three steps use the same rule, with no extra reminder. With no hooks,
+queue eligibility is at 7 minutes initially and 12 minutes after each attempt,
+plus up to 30 seconds daemon scan delay. Restart does not restart the window.
+Active recv waits suppress both channels without resetting deadlines or spending
+steps. Already-read reply debts get no reminders here. New-ID hints and priority
+body submissions are independent of the three-step limit.
 
-Before queueing, the daemon checks the local Codex rollout: an unfinished turn or
-a write in the last 120 seconds defers queue without spending a step. A short
-trailing queue marker must appear as a user message in that rollout before another
-queue can be sent. Missing logs do not prove activity, but an unconfirmed queued
-marker still blocks piling up more messages. This evidence is not proof of read.
+No transcript reading, turn-state reporting, busy detector, queue marker, or
+consumption gate is used. A busy conversation may accumulate visible queue
+messages; this is accepted, not a liveness claim. Bus-command hooks remain silent
+and do not claim or postpone reminders.
 
 `bus contacts wake status` reports reminder_step, next_reminder_at, stopped,
-last_channel, third_waiting_for_idle, and result. The global daemon switch and
+last_channel, queue_after, phase, and result. The global daemon switch and
 contact preference both apply. Failure/timeout may consume an attempt; queue
 submission and hook context are not proof the model read or acted. A closed
 session may process an old queue hint only after reopening. Reconcile with recv;
 empty mail after a stale hint is normal, and an actual queue wake costs a turn.
 
 Priority mail bypasses the five-minute delay and ordinary five-second hook throttle.
-It uses the next hook if active, otherwise an immediate daemon queue attempt,
-deduplicated per inbox ID and not counted in the staircase; definite failures can
-be retried, successful/uncertain submissions cannot. Priority body
+An eligible hook can submit it immediately; queue is eligible after 30 seconds.
+It is deduplicated per inbox ID and not counted in the staircase. Definite failures
+allow at most two retries (three total attempts); a queue retry waits 30 seconds
+after the failed attempt. Successful/uncertain submissions cannot retry. After
+the limit, normal recv and the ordinary staircase remain available. Priority body
 previews retain their peer provenance; use recv or the eligible explicit ACK. Neither ordinary
 nor priority injection ACKs mail or clears debts, and neither releases live wait.
 """,

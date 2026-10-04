@@ -184,7 +184,7 @@ class HookNotifyTests(unittest.TestCase):
             self.assertIsNotNone(conn.execute('SELECT acked_at FROM inbox_items WHERE id=20').fetchone()[0])
             self.assertIsNone(conn.execute('SELECT acked_at FROM inbox_items WHERE id=21').fetchone()[0])
 
-    def test_whoami_tool_records_activity_and_next_tool_injects_urgent(self):
+    def test_whoami_activity_does_not_extend_priority_queue_window(self):
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
         self.server.codex_wake_enabled = True
@@ -196,7 +196,7 @@ class HookNotifyTests(unittest.TestCase):
             conn.execute('UPDATE inbox_items SET urgent=1 WHERE id=20')
         with patch.object(codex_wake, 'queue_hint', return_value='failed') as queue:
             codex_wake.WakeWorker(self.server).tick(observed + 40)
-            queue.assert_not_called()
+            self.assertEqual(queue.call_count, 1)
         self.assertIn('PRIORITY message #20', self.call().stdout)
 
     def test_old_failed_queue_record_does_not_block_later_real_hook(self):

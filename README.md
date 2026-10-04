@@ -432,10 +432,10 @@ The context explicitly calls it **a peer message via agent-bus, not from the
 user**. There are no attachments or titles in the injection.
 Priority-only probes bypass the ordinary five-second hint throttle, so the next
 tool/prompt hook can notice an interrupt without repeating ordinary hints.
-If no hook was seen
-for 120 seconds, the daemon attempts immediate queue delivery instead, without
-the five-minute delay. Successful HTTP priority sends signal the worker; the
-30-second scan remains a fallback. Successful or uncertain inbox IDs are not retried across
+An eligible hook can submit priority immediately. Queue becomes eligible 30 seconds
+after max(message creation, binding creation), regardless of recent activity.
+Successful HTTP priority sends signal the worker; the 30-second scan remains a
+fallback. Successful or uncertain inbox IDs are not retried across
 hook and queue, separately from the ordinary staircase and without spending a
 step. Further unread reminders use the ordinary rules. Larger priority batches
 are spread over subsequent hooks/scans. Active recv waits suppress injection.
@@ -445,8 +445,10 @@ Submission is **not receipt**: it never claims, ACKs, or clears a message.
 context, not that the model read it. Main-DB `urgent_deliveries` stores item ID,
 channel, submission time, outcome (`ok/failed/uncertain`), and truncation. A
 crash/timeout is uncertain and does not provoke blind priority retries. An explicit
-failure can be reclaimed by a later hook (preferred while active) or queue scan;
-it must not permanently suppress the full priority context.
+failure can be reclaimed by a later hook or queue scan, with at most two retries
+(three total attempts per item). A queue retry waits 30 seconds after the failed
+attempt. The cap persists across restarts; old failed submissions count as one
+attempt. Exhausted items remain available through recv and ordinary reminders.
 After personally reading a full priority context, the recipient may `bus ack <id>`:
 only their own priority item with a successful, untruncated submission qualifies.
 This records `ack_method=hook-shown` (agent self-attestation); normal client ACK
@@ -459,7 +461,7 @@ UI details and history receipts distinguish submission evidence from ACK.
 Non-Codex recipients receive the priority marker only.
 The queue switch also disables priority queue wake; immediate priority hook context,
 like immediate ordinary hook hints, is independent of scheduled-wake preferences.
-The sidecar stores preferences and reminder scheduling, not priority receipt facts
+The sidecar stores preferences, reminder scheduling and priority attempt counts, not priority receipt facts
 or bodies. Crash/timeout ambiguity may lose a hint, not the durable message.
 
 Codeg-managed Codex contacts should use `bus contacts wake off`: external queue
@@ -478,18 +480,19 @@ For unACKed, unabandoned DM/mention items with no active lease, one shared
 staircase follows: oldest pending item reaches **5 minutes**, then **10 minutes**
 after that reminder, then **10 minutes** after the second. At most **3 counted
 reminders** occur per unread episode; new messages do not reset it.
-The daemon checks every 30 seconds. For steps 1 and 2, a hook request within the
-last **120 seconds** reserves the channel for the next tool/prompt hook; otherwise
-the daemon uses `codex queue`. A shared sidecar transaction prevents the two
+The daemon checks every 30 seconds. At each due time, a **120-second hook window**
+starts: the next eligible tool/prompt hook can claim the reminder. After that
+deadline the daemon may use `codex queue`; a late hook may still win the claim.
+A shared sidecar transaction prevents the two
 channels from spending the same step. Concurrent immediate and scheduled hook
 hints are combined into one context message (only the due scheduled step counts).
 
-**Step 3 is queue-only.** While hooks remain active it stays unspent; at most ONE
-extra hook reminder is allowed after 10 minutes, without consuming step 3. When
-hooks stop for 120 seconds and mail remains unread, the daemon spends the final
-step with queue, then stops. New-ID immediate hook hints remain independent.
-The episode has a hard budget of three counted steps plus one extra hook; new-ID
-hints and priority body submissions are independent, not counted here.
+All three steps use the same rule; there is no extra hook reminder. Without hooks,
+the first queue is eligible after 7 minutes and subsequent ones after 12 minutes
+from the previous attempt (plus up to 30 seconds scan delay). A hook can claim
+earlier, at the 5/10/10 due times. The next interval starts at actual reservation,
+not an imaginary catch-up schedule. New-ID hints and priority body submissions
+are independent, not counted in the three scheduled attempts.
 Active recv waits, plus a 5-second grace between wait slices, suppress scheduled
 hints. No extra reminders are added for already-read but unanswered requests:
 Stop/`recv --wait`/`owed` already cover those.
@@ -499,23 +502,17 @@ also resets them. Partial ACK and leased-but-unACKed deliveries do not refill th
 budget, including after lease expiry. New arrivals join an unfinished episode.
 Whoami, sending to others, directory/status queries and hook activity do not reset
 or postpone reminders. The first reminder base is max(oldest pending creation,
-binding creation). Recent hook activity selects the channel only.
+binding creation). Bus-command hooks silently record activity but do not claim a
+reminder or extend its deadline. Only eligible non-bus tool/prompt hooks inject it.
 The old queue watermark, fixed 600-second cooldown, and
 single-unanswered-wake gate are no longer used.
 
-Before either scheduled or priority queue submission, the daemon reads the exact
-thread's local `CODEX_HOME/sessions/**/rollout-*-<thread>.jsonl`. An unmatched
-`task_started` (until corresponding `task_complete`/`turn_aborted`) or a write
-within 120 seconds defers queue without spending its budget. Large logs are read
-incrementally; incomplete scans conservatively defer queue too. Missing/unreadable
-logs fall back to the existing activity rules, not an invented liveness claim.
-Each queue message has a short trailing `[bus:q:...]` marker. The sidecar keeps
-one pending marker per binding across daemon restarts; only its appearance in a
-rollout user message releases that gate. Queue success/timeout without confirmed
-consumption blocks further queueing, even if the log is unavailable. Explicit
-queue failure releases the reservation for retry. No transcript bodies or raw
-session credentials are stored in the sidecar. Already queued old reminders are
-not removed by this change. These guards do not establish Codeg compatibility.
+No transcript scanning, turn-state reports, queue markers, consumption gates, or
+busy/idle detector are used. Due times derive from durable message/binding and
+attempt timestamps, so restarting the daemon does not restart the hook window.
+A busy conversation can accumulate visible queued hints; users can remove them.
+Three is the ordinary reminder limit, not a cap on independent priority messages.
+This does not establish Codeg compatibility.
 
 Only active Codex contacts participate in scheduled reminders. Queue additionally
 requires a full session UUID on the daemon's machine (or no recorded machine).
@@ -541,9 +538,9 @@ Both global and contact switches default to on. `bus doctor` reports the daemon'
 global `codex_wake_enabled` flag; a contact preference alone does not guarantee
 that wake is available. Switches control scheduled reminders on both channels,
 not the separate immediate new-ID hook. Status exposes `reminder_step`,
-`next_reminder_at` (Unix time), `stopped`, `last_channel`, and
-`third_waiting_for_idle`. Next time is the policy due time, not a delivery promise
-when disabled, waiting, or busy. The daemon discards subprocess stdout/stderr, enforces a
+`next_reminder_at` (Unix time), `queue_after`, `phase` (scheduled / waiting-hook /
+queue-ready / stopped / idle), `stopped`, and `last_channel`. Due time is not a
+delivery promise when disabled or waiting. The daemon discards subprocess stdout/stderr, enforces a
 10-second timeout, and records only fixed failure codes/counters. Missing Codex,
 unsupported Windows wrappers, failures, and timeouts produce no repeated logs.
 On Windows the npm native binary or a PATH `codex.exe` is required; no shell or
@@ -552,7 +549,8 @@ batch interpolation is used and no console window is opened.
 Preferences, binding ID, hook recency, step, timestamps, and counters persist in
 `<bus.db>.codex-wake.sqlite3` next to the bus database; **back up and restore both
 together**. The sidecar contains no credentials or message bodies. It is separate
-from the main schema so wake never migrates or writes the message database.
+from the main schema; ordinary reminders do not write message receipts, while
+priority submission evidence is recorded separately in the main database.
 Steps are reserved **before** external delivery, including failures/timeouts, to
 avoid retry storms and duplicate queue messages after a crash. Counters describe
 bounded attempts, not proof of model consumption; a lost hook response can spend

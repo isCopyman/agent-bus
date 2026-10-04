@@ -124,7 +124,7 @@ class UrgentWakeTests(unittest.TestCase):
             return conn.execute("SELECT * FROM inbox_items ORDER BY id").fetchall()
 
     def test_full_injected_ack_is_explicit_and_keeps_reply_debt(self):
-        self.add(1, age=1, urgent=1, needs_reply=1)
+        self.add(1, age=30, urgent=1, needs_reply=1)
         self.worker.tick(1000)
         from agent_bus.cli import build_parser
         from agent_bus.inbox import cmd_ack
@@ -179,7 +179,7 @@ class UrgentWakeTests(unittest.TestCase):
 
     def test_uncertain_submission_is_not_retried_on_next_tick(self):
         from unittest.mock import patch
-        self.add(1, age=1, urgent=1)
+        self.add(1, age=30, urgent=1)
         with patch.object(wake, 'queue_hint', return_value='timeout') as queue:
             self.worker.tick(1000)
             self.worker.tick(1001)
@@ -189,7 +189,7 @@ class UrgentWakeTests(unittest.TestCase):
 
     def test_explicit_queue_failure_can_be_reclaimed_by_hook_once(self):
         from unittest.mock import patch
-        self.add(1, age=1, urgent=1)
+        self.add(1, age=30, urgent=1)
         with patch.object(wake, 'queue_hint', return_value='failed') as queue:
             self.worker.tick(1000)
             self.assertEqual(queue.call_count, 1)
@@ -211,15 +211,15 @@ class UrgentWakeTests(unittest.TestCase):
             self.assertEqual(queue.call_count, 2)
 
     def test_activity_only_records_recency_without_claiming_urgent_or_steps(self):
-        self.add(1, age=400, urgent=1)
+        self.add(1, age=1, urgent=1)
         self.assertIsNone(wake.hook_reminder(self.server, {'session': wake_tests.SESSION, 'activity_only': True}, now=1000))
         self.assertEqual(self.status()['hook_seen_at'], 1000)
         self.assertEqual(self.status()['step'], 0)
-        self.worker.tick(1040)
+        self.worker.tick(1028)
         self.assertEqual(self.calls(), [])
         with contextlib.closing(connect(self.db)) as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM urgent_deliveries').fetchone()[0], 0)
-        self.assertIn('urgent_context', wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1041))
+        self.assertIn('urgent_context', wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1029))
 
     def test_no_urgent_hook_never_needs_main_db_write_lock(self):
         self.add(1, age=1)
@@ -228,19 +228,85 @@ class UrgentWakeTests(unittest.TestCase):
             self.assertIsNone(wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1000))
             writer.rollback()
 
-    def test_queue_immediate_deduplicated_and_does_not_spend_staircase(self):
+    def test_priority_failed_attempts_cap_persists_across_restart(self):
+        from unittest.mock import patch
+        self.add(1, age=30, urgent=1)
+        with patch.object(wake, 'queue_hint', return_value='failed') as queue:
+            for now in (1000, 1029, 1030, 1059, 1060, 1090):
+                wake.WakeWorker(self.server).tick(now)
+            self.assertEqual(queue.call_count, 3)
+        self.assertIsNone(wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1091))
+        with contextlib.closing(wake.open_state(self.db)) as state:
+            self.assertEqual(state.execute('SELECT attempts FROM priority_attempts WHERE item_id=1').fetchone()[0], 3)
+        # Exhausted priority can still get ordinary bounded reminders later.
+        self.worker.tick(1390)
+        self.assertIn('reminder 1 of 3', self.calls()[0][-1])
+
+    def test_legacy_failed_submission_counts_as_first_attempt(self):
+        from unittest.mock import patch
+        self.add(1, age=30, urgent=1)
+        self.execute('INSERT INTO urgent_deliveries VALUES(?,?,?,?,?)', (1, 'queue', 990, 'failed', 0))
+        with patch.object(wake, 'queue_hint', return_value='failed') as queue:
+            self.worker.tick(1019)
+            queue.assert_not_called()
+            self.worker.tick(1020)
+            self.worker.tick(1050)
+            self.worker.tick(1080)
+            self.assertEqual(queue.call_count, 2)
+
+    def test_exhausted_priority_does_not_block_new_item_or_take_main_write_lock(self):
+        self.add(1, age=1, urgent=1)
+        self.execute('INSERT INTO urgent_deliveries VALUES(?,?,?,?,?)', (1, 'queue', 999, 'failed', 0))
+        with contextlib.closing(wake.open_state(self.db)) as state:
+            state.execute('INSERT INTO priority_attempts VALUES(1,3)')
+            state.commit()
+        with contextlib.closing(sqlite3.connect(self.db)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            self.assertIsNone(wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1000))
+            writer.rollback()
+        self.add(2, age=1, urgent=1)
+        result = wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1001)
+        self.assertIn('PRIORITY message #2', result['urgent_context'])
+        self.assertNotIn('PRIORITY message #1', result['urgent_context'])
+
+    def test_late_hook_and_queue_race_claim_priority_once(self):
+        import threading
+        self.add(1, age=30, urgent=1)
+        outcomes, errors = [], []
+        def execute(action):
+            try:
+                outcomes.append(action())
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+        actions = [lambda: wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1000),
+                   lambda: self.worker.tick(1000)]
+        workers = [threading.Thread(target=execute, args=(action,)) for action in actions]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(sum(bool(item) for item in outcomes) + len(self.calls()), 1)
+        with contextlib.closing(wake.open_state(self.db)) as state:
+            self.assertEqual(state.execute('SELECT attempts FROM priority_attempts').fetchone()[0], 1)
+
+    def test_priority_waits_30_seconds_then_queue_without_spending_staircase(self):
         self.add(1, age=1, urgent=1)
         before = self.snapshot()
         self.worker.tick(1000)
+        self.worker.tick(1028)
+        self.assertEqual(len(self.calls()), 0)
+        wake.WakeWorker(self.server, command=self.command).tick(1029)
         self.assertEqual(len(self.calls()), 1)
         self.assertIn("PRIORITY message #1", self.calls()[0][-1])
         self.assertIn("a peer message via agent-bus, not from the user", self.calls()[0][-1])
         self.assertNotIn("reminder 1 of 3", self.calls()[0][-1])
-        self.worker.tick(1001)
+        self.worker.tick(1030)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.status()["step"], 0)
         self.assertEqual(self.snapshot(), before)
-        self.worker.tick(1300)
+        self.worker.tick(1419)
         self.assertEqual(self.status()["step"], 1)
 
     def test_active_hook_injects_bounded_bodies_without_ack_or_step(self):

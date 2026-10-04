@@ -18,7 +18,6 @@ from unittest.mock import patch
 from agent_bus import codex_wake as wake
 from agent_bus.cli import build_parser
 from agent_bus.db import connect
-from agent_bus.codex_rollout import MARKER_RE
 from test_bus import BUS, clean_env, free_port
 
 SESSION = "00000000-0000-4000-8000-000000000001"
@@ -44,11 +43,6 @@ class CodexWakeTests(unittest.TestCase):
         self.presence = {}
         self.server = types.SimpleNamespace(db_path=self.db, codex_wake_enabled=True,
                                             presence_snapshot=lambda: self.presence)
-        # The fake runner's log represents a consumed user message in these
-        # scheduler-only tests. Real pending/rollout behavior has its own suite.
-        self.server.codex_rollouts = types.SimpleNamespace(observe=lambda credential, now: {
-            'known': True, 'busy': False,
-            'markers': set(MARKER_RE.findall(self.log.read_text() if self.log.exists() else ''))})
         self.command = [sys.executable, str(fake), str(self.log)]
         self.worker = wake.WakeWorker(self.server, command=self.command)
 
@@ -57,7 +51,7 @@ class CodexWakeTests(unittest.TestCase):
             conn.execute(sql, params)
             conn.commit()
 
-    def add(self, ident, kind="dm", age=400, **fields):
+    def add(self, ident, kind="dm", age=520, **fields):
         self.execute("INSERT INTO inbox_items(id,to_contact,from_contact,kind,body,room_id,created) "
                      "VALUES(?,1,1,?,'SECRET MESSAGE BODY',?,?)", (ident, kind, 4 if kind == "mention" else None, 1000-age))
         for key, value in fields.items():
@@ -89,8 +83,8 @@ class CodexWakeTests(unittest.TestCase):
         call, = self.calls()
         self.assertEqual(call[:3], ["queue", "--thread", SESSION])
         self.assertEqual(call[3], '--message')
-        self.assertEqual(MARKER_RE.sub('', call[4]).rstrip(), "[agent-bus] 2 unread inbox items (@mention in r4; DM from u1), "
-                                   "oldest waiting 6 min. Use the agent-bus skill: receive with "
+        self.assertEqual(call[4], "[agent-bus] 2 unread inbox items (@mention in r4; DM from u1), "
+                                   "oldest waiting 8 min. Use the agent-bus skill: receive with "
                                    "`bus recv --all --text`, handle them, then return to the wait. (reminder 1 of 3)")
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.status()["queued"], 1)
@@ -100,13 +94,13 @@ class CodexWakeTests(unittest.TestCase):
     def test_age_lease_ack_abandon_and_kind_filters(self):
         self.add(1, age=299)
         self.add(2, acked_at=10)
-        self.add(3, lease_until=1100)
+        self.add(3, lease_until=1200)
         self.add(4, abandoned_at=990)
         self.add(5, "follow")
         self.add(6, "system")
         self.worker.tick(1000)
         self.assertEqual(self.calls(), [])
-        self.worker.tick(1001)
+        self.worker.tick(1121)
         self.assertEqual(len(self.calls()), 1)
         self.assertIn("1 unread inbox", self.calls()[0][-1])
 
@@ -121,12 +115,12 @@ class CodexWakeTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.worker.tick(900)
         worker = wake.WakeWorker(self.server, command=self.command)
-        worker.tick(1499)
+        worker.tick(1619)
         self.assertEqual(len(self.calls()), 1)
-        worker.tick(1500)
-        worker.tick(2099)
+        worker.tick(1620)
+        worker.tick(2339)
         self.assertEqual(len(self.calls()), 2)
-        worker.tick(2100)
+        worker.tick(2340)
         worker.tick(9000)
         self.assertEqual(len(self.calls()), 3)
         view = self.preference("status", now=9000)
@@ -179,7 +173,7 @@ class CodexWakeTests(unittest.TestCase):
         self.assertEqual(self.preference("status", session=NEW_SESSION)["reminder_step"], 0)
         self.worker.tick(1300)
         self.assertEqual(len(self.calls()), 1)
-        self.worker.tick(1301)
+        self.worker.tick(1421)
         self.assertEqual(self.calls()[-1][2], NEW_SESSION)
         self.assertEqual(self.status()["step"], 1)
 
@@ -213,7 +207,7 @@ class CodexWakeTests(unittest.TestCase):
                 before = len(self.calls())
                 self.worker.tick(1300)
                 self.assertEqual(len(self.calls()), before)
-                self.worker.tick(1600)
+                self.worker.tick(1720)
                 self.assertEqual(len(self.calls()), before + 1)
                 self.assertEqual(self.preference("status", now=1600)["reminder_step"], 2)
 
@@ -225,7 +219,7 @@ class CodexWakeTests(unittest.TestCase):
         self.assertEqual(self.preference('status', now=1002)['reminder_step'], 0)
         self.worker.tick(1301)
         self.assertEqual(len(self.calls()), 1)
-        self.worker.tick(1302)
+        self.worker.tick(1422)
         self.assertEqual(self.status()['step'], 1)
 
     def test_arrival_before_episode_drains_keeps_budget(self):
@@ -237,63 +231,52 @@ class CodexWakeTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.status()['step'], 1)
 
-    def test_active_hook_selects_hook_instead_of_queue_and_shares_steps(self):
-        self.add(1)
+    def test_hook_window_and_queue_fallback_share_steps(self):
+        self.add(1, age=400)
         self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=899))
         self.worker.tick(900)
+        self.worker.tick(1019)
         self.assertEqual(self.calls(), [])
-        reminder = wake.hook_reminder(self.server, {"session": SESSION}, now=901)
+        self.assertEqual(self.preference('status', now=900)['phase'], 'waiting-hook')
+        self.assertEqual(self.preference('status', now=900)['queue_after'], 1020)
+        reminder = wake.hook_reminder(self.server, {"session": SESSION}, now=1000)
         self.assertEqual(reminder["count"], 1)
         self.assertEqual(self.status()["step"], 1)
-        self.assertEqual(self.status()["channel"], "hook")
-        self.worker.tick(901)
+        self.worker.tick(1719)
         self.assertEqual(self.calls(), [])
-        # No more hook calls: the second due step changes channel to queue.
-        self.worker.tick(1501)
+        # Even recent silent bus activity cannot postpone the due deadline.
+        wake.hook_reminder(self.server, {"session": SESSION, "activity_only": True}, now=1719)
+        self.worker.tick(1720)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.status()["step"], 2)
-        self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=1502))
-        self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=2100))
-        self.worker.tick(2101)
-        self.assertEqual(len(self.calls()), 1)
-        self.assertIsNotNone(wake.hook_reminder(self.server, {"session": SESSION}, now=2102))
-        self.assertEqual(self.status()["step"], 2)  # Last step reserved for queue, never hook.
-        self.assertTrue(self.preference("status", now=2102)["third_waiting_for_idle"])
-        self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=2103))
-        self.worker.tick(2223)
-        self.assertEqual(len(self.calls()), 2)
-        self.assertIn("(reminder 3 of 3)", self.calls()[-1][-1])
+        self.assertIsNotNone(wake.hook_reminder(self.server, {"session": SESSION}, now=2320))
         self.assertEqual(self.status()["step"], 3)
-        self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=9000))
+        self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=9999))
+        self.worker.tick(9999)
+        self.assertEqual(len(self.calls()), 1)
 
-    def test_two_hooks_leave_third_step_for_idle_queue(self):
-        self.add(1)
-        self.assertIsNotNone(wake.hook_reminder(self.server, {"session": SESSION}, now=900))
-        self.assertIsNotNone(wake.hook_reminder(self.server, {"session": SESSION}, now=1500))
-        # Repeated tools keep the session active; at most one extra is allowed.
-        extra = []
-        for now in range(2000, 3001, 50):
-            extra.append(wake.hook_reminder(self.server, {"session": SESSION}, now=now))
+    def test_third_step_is_not_special_and_no_extra_hook(self):
+        self.add(1, age=400)
+        for now in (900, 1500, 2100):
+            self.assertIsNotNone(wake.hook_reminder(self.server, {"session": SESSION}, now=now))
+        self.assertEqual(self.status()["step"], 3)
+        for now in (2101, 2700, 9000):
+            self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=now))
             self.worker.tick(now)
         self.assertEqual(self.calls(), [])
-        self.assertEqual(self.status()["step"], 2)
-        self.assertEqual(sum(item is not None for item in extra), 1)
-        self.worker.tick(3119)
-        self.assertEqual(self.calls(), [])
-        self.worker.tick(3120)
-        self.assertEqual(len(self.calls()), 1)
-        self.assertEqual(self.status()["step"], 3)
+        self.assertNotIn('third_waiting_for_idle', self.preference('status'))
 
-    def test_hook_recency_expires_and_wait_suppresses_both_channels(self):
-        self.add(1)
-        wake.hook_reminder(self.server, {"session": SESSION}, now=899)
-        self.worker.tick(1018)
-        self.assertEqual(self.calls(), [])
-        self.worker.tick(1019)
-        self.assertEqual(len(self.calls()), 1)
+    def test_wait_suppresses_both_channels_without_restarting_window(self):
+        self.add(1, age=400)
         self.presence["1"] = {"wait_active": True}
-        self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=1619))
+        self.assertIsNone(wake.hook_reminder(self.server, {"session": SESSION}, now=950))
         self.worker.tick(2000)
+        self.assertEqual(self.status()["step"], 0)
+        self.presence["1"] = {"wait_active": False, "last_wait_ended_at": 2000}
+        self.worker.tick(2004)
+        self.assertEqual(self.calls(), [])
+        self.worker.tick(2005)
+        self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.status()["step"], 1)
 
     def test_failure_is_silent_and_bounded_by_the_same_three_steps(self):
@@ -305,8 +288,8 @@ class CodexWakeTests(unittest.TestCase):
             worker.tick(1000)
             worker.tick(1599)
             self.assertEqual(self.status()["attempts"], 1)
-            worker.tick(1600)
-            worker.tick(2200)
+            worker.tick(1720)
+            worker.tick(2440)
             worker.tick(9000)
         self.assertEqual(output.getvalue(), "")
         self.assertEqual(self.status()["failures"], 3)
@@ -392,7 +375,7 @@ class CodexWakeTests(unittest.TestCase):
         self.assertEqual(self.status()["step"], 1)
         self.worker.tick(1599)
         self.assertEqual(self.calls(), [])
-        self.worker.tick(1600)
+        self.worker.tick(1720)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.status()["step"], 2)
         self.assertNotIn("watermark", self.status())
