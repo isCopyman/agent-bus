@@ -44,8 +44,8 @@ def format_history(result, *, code=0, verbose=False):
             room = message["room"]
             route += f" → {room['name']}({room['room']})"
         header = f"{message['ref']} | {_history_time(message['created'])} | {route}"
-        if message.get("urgent"):
-            header += " | URGENT"
+        if message.get("priority") or message.get("urgent"):
+            header += " | PRIORITY"
         if message.get("reply_to"):
             header += " | re " + message["reply_to"]
         lines.append(header)
@@ -113,8 +113,8 @@ def _message(message):
     required = message.get("needs_reply") is True
     lines = [f"Inbox #{item_id} | From: {message.get('from') or 'unknown'} "
              f"({sender or 'no contact'}) | {kind}"]
-    if message.get("urgent"):
-        lines[0] += " | URGENT"
+    if message.get("priority") or message.get("urgent"):
+        lines[0] += " | PRIORITY"
     earlier = message.get("urgent_delivery")
     if earlier and earlier.get("outcome") == "ok":
         when = _history_time(earlier["submitted_at"])
@@ -164,7 +164,7 @@ def _message(message):
     known = {"id", "kind", "from", "from_contact", "to", "to_contact", "body",
              "created", "dm_id", "in_reply_to", "room", "room_id", "room_name",
              "post_id", "first_post_id", "last_post_id", "post_count", "needs_reply",
-             "reply_hint", "read_hint", "attachments", "note", "delivery", "urgent", "urgent_delivery"}
+             "reply_hint", "read_hint", "attachments", "note", "delivery", "urgent", "priority", "urgent_delivery"}
     extra = {key: value for key, value in message.items() if key not in known}
     if extra:
         lines.append("Additional fields: " + _dump(extra))

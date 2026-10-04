@@ -28,11 +28,11 @@ class UrgentStorageTests(unittest.TestCase):
         run(self.db, "room", "create", "test", "--members", "u2", "--session", "sender-session")
 
     def send(self, *more):
-        return run(self.db, "send", "--to", "u2", "--notify", "--body", "change direction", "--urgent",
+        return run(self.db, "send", "--to", "u2", "--notify", "--body", "change direction", "--priority",
                    "--session", "sender-session", *more)
 
     def post(self, *more):
-        return run(self.db, "post", "--room", "r1", "--body", "stop this step", "--urgent",
+        return run(self.db, "post", "--room", "r1", "--body", "stop this step", "--priority",
                    "--session", "sender-session", *more)
 
     def test_persistence_recv_history_around_and_ui(self):
@@ -40,10 +40,11 @@ class UrgentStorageTests(unittest.TestCase):
         self.assertTrue(self.post("--mention", "u2")["urgent"])
         recv = run(self.db, "recv", "--all", "--session", "receiver-session")
         self.assertTrue(all(item["urgent"] for item in recv["messages"] if item["kind"] in ("dm", "mention")))
-        self.assertEqual(format_recv(recv).count("| URGENT"), 2)
+        self.assertTrue(all(item['priority'] == item['urgent'] for item in recv['messages']))
+        self.assertEqual(format_recv(recv).count("| PRIORITY"), 2)
         history = run(self.db, "history", "--all", "--session", "sender-session")
         self.assertTrue(all(item["urgent"] for item in history["messages"]))
-        self.assertEqual(format_history(history).count("| URGENT"), 2)
+        self.assertEqual(format_history(history).count("| PRIORITY"), 2)
         around = run(self.db, "history", "--around", "post:1", "--session", "sender-session")
         self.assertTrue(around["messages"][0]["urgent"])
         with contextlib.closing(connect(self.db)) as conn:
@@ -170,13 +171,13 @@ class UrgentWakeTests(unittest.TestCase):
         from agent_bus.cli import build_parser
         self.add(1, age=1, urgent=1, attachments='[{"name":"report.txt","file":"isolated-not-fetched"}]')
         result = wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1000)
-        self.assertIn('URGENT message #1', result['urgent_context'])
+        self.assertIn('PRIORITY message #1', result['urgent_context'])
         self.assertNotIn('bus ack 1', result['urgent_context'])
         args = build_parser().parse_args(['ack', '1', '--session', wake_tests.SESSION])
         with contextlib.closing(connect(self.db)) as conn:
             self.assertEqual(cmd_ack(conn, args)['error'], 'attachment-requires-recv')
 
-    def test_failed_or_uncertain_submission_is_not_retried_on_next_tick(self):
+    def test_uncertain_submission_is_not_retried_on_next_tick(self):
         from unittest.mock import patch
         self.add(1, age=1, urgent=1)
         with patch.object(wake, 'queue_hint', return_value='timeout') as queue:
@@ -186,12 +187,53 @@ class UrgentWakeTests(unittest.TestCase):
         with contextlib.closing(connect(self.db)) as conn:
             self.assertEqual(conn.execute('SELECT outcome FROM urgent_deliveries').fetchone()[0], 'uncertain')
 
+    def test_explicit_queue_failure_can_be_reclaimed_by_hook_once(self):
+        from unittest.mock import patch
+        self.add(1, age=1, urgent=1)
+        with patch.object(wake, 'queue_hint', return_value='failed') as queue:
+            self.worker.tick(1000)
+            self.assertEqual(queue.call_count, 1)
+        result = wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1001)
+        self.assertIn('PRIORITY message #1', result['urgent_context'])
+        self.assertIsNone(wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1002))
+        with contextlib.closing(connect(self.db)) as conn:
+            row = conn.execute('SELECT channel,outcome,submitted_at FROM urgent_deliveries').fetchone()
+            self.assertEqual(tuple(row), ('hook', 'ok', 1001))
+            self.assertIsNone(conn.execute('SELECT acked_at FROM inbox_items').fetchone()[0])
+
+    def test_explicit_failure_can_retry_queue_but_uncertain_stops_retrying(self):
+        from unittest.mock import patch
+        self.add(1, age=1, urgent=1)
+        with patch.object(wake, 'queue_hint', side_effect=['failed', 'timeout']) as queue:
+            self.worker.tick(1000)
+            self.worker.tick(1030)
+            self.worker.tick(1060)
+            self.assertEqual(queue.call_count, 2)
+
+    def test_activity_only_records_recency_without_claiming_urgent_or_steps(self):
+        self.add(1, age=400, urgent=1)
+        self.assertIsNone(wake.hook_reminder(self.server, {'session': wake_tests.SESSION, 'activity_only': True}, now=1000))
+        self.assertEqual(self.status()['hook_seen_at'], 1000)
+        self.assertEqual(self.status()['step'], 0)
+        self.worker.tick(1040)
+        self.assertEqual(self.calls(), [])
+        with contextlib.closing(connect(self.db)) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM urgent_deliveries').fetchone()[0], 0)
+        self.assertIn('urgent_context', wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1041))
+
+    def test_no_urgent_hook_never_needs_main_db_write_lock(self):
+        self.add(1, age=1)
+        with contextlib.closing(sqlite3.connect(self.db)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            self.assertIsNone(wake.hook_reminder(self.server, {'session': wake_tests.SESSION}, now=1000))
+            writer.rollback()
+
     def test_queue_immediate_deduplicated_and_does_not_spend_staircase(self):
         self.add(1, age=1, urgent=1)
         before = self.snapshot()
         self.worker.tick(1000)
         self.assertEqual(len(self.calls()), 1)
-        self.assertIn("URGENT message #1", self.calls()[0][-1])
+        self.assertIn("PRIORITY message #1", self.calls()[0][-1])
         self.assertIn("a peer message via agent-bus, not from the user", self.calls()[0][-1])
         self.assertNotIn("reminder 1 of 3", self.calls()[0][-1])
         self.worker.tick(1001)
@@ -211,7 +253,7 @@ class UrgentWakeTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         first = wake.hook_reminder(self.server, {"session": wake_tests.SESSION}, now=1000)["urgent_context"]
         self.assertLessEqual(len(first), 2000)
-        self.assertEqual(first.count("URGENT message"), 2)
+        self.assertEqual(first.count("PRIORITY message"), 2)
         self.assertIn("[truncated at 500 characters]", first)
         self.assertNotIn("纠正" * 251, first)
         second = wake.hook_reminder(self.server, {"session": wake_tests.SESSION}, now=1001)["urgent_context"]
@@ -230,8 +272,24 @@ class UrgentWakeTests(unittest.TestCase):
     def test_formatter_preserves_short_body_and_peer_provenance(self):
         text, ids = format_urgent([{"id": 1, "from_contact": 9, "body": "stop"}])
         self.assertEqual(ids, [1])
-        self.assertIn("not from the user): stop.", text)
+        self.assertIn("not from the user;", text)
+        self.assertIn("they are waiting on you): stop.", text)
         self.assertIn("It stays unread", text)
+
+    def test_priority_flag_and_hidden_legacy_alias_share_behavior(self):
+        import io
+        from agent_bus.cli import build_parser
+        parser = build_parser()
+        for command in ('send', 'post'):
+            for flag in ('--priority', '--urgent'):
+                required = ['--to', 'u2'] if command == 'send' else ['--room', 'r1', '--mention', 'u2']
+                args = parser.parse_args([command, *required, '--body', 'follow-up', flag])
+                self.assertTrue(args.urgent)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
+                parser.parse_args([command, '--help'])
+            self.assertIn('--priority', output.getvalue())
+            self.assertNotIn('--urgent', output.getvalue())
 
 
 if __name__ == "__main__":

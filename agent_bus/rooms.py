@@ -270,9 +270,8 @@ def cmd_post(conn, args):
         return {"ok": False, "error": "attachment-not-found", "detail": str(exc)}
     conn.commit()
     conn.execute("BEGIN IMMEDIATE")
-    from .urgent import accept_urgent, receipt
     created = _now()
-    urgent = accept_urgent(conn, actor["contact_id"], getattr(args, "urgent", False), created)
+    urgent = bool(getattr(args, "urgent", False))
     cur = conn.execute(
         "INSERT INTO room_posts(room_id,from_contact,body,attachments,reply_to_post,created,urgent) "
         "VALUES(?,?,?,?,?,?,?)",
@@ -316,8 +315,7 @@ def cmd_post(conn, args):
                  room["id"], post_id, post_id, post_id, _now()))
     conn.commit()
     out = {"ok": True, **_room_ref(room), "post": post_id,
-           "mentions": [f"u{contact_id}" for contact_id in mentions], "ask": bool(args.ask)}
-    receipt(out, getattr(args, "urgent", False), urgent)
+           "mentions": [f"u{contact_id}" for contact_id in mentions], "ask": bool(args.ask), "priority": urgent, "urgent": urgent}
     if mentions:
         try:
             presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
@@ -353,6 +351,7 @@ def _post_dict(conn, row, actor_id):
            "from": author["display_name"] + (" (retired)" if author["retired_at"] else ""),
            "body": row["body"], "created": row["created"],
            "urgent": bool(row["urgent"]),
+           "priority": bool(row["urgent"]),
            "mentioned_me": mentioned is not None, "owed_by_me": owed}
     asked = [item for item in mentions if item["needs_reply"]]
     if asked:

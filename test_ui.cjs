@@ -72,11 +72,13 @@ test('identity colour survives rename; avatar shows harness and factual wait mar
   assert.equal(h.run("contactTone('u1')"), 'contact-human');
 });
 
-test('urgent message badge is visible even for continued chat messages', () => {
+test('priority badge and legacy urgent field work for continued messages', () => {
   const h = harness();
-  const node = h.run(`messageNode({kind:'dm',id:99,created:1,from_contact:'u2',to_contact:'u1',
-    from:'opus-1',body:'stop',urgent:true,attachments:[]}, {continued:true})`);
-  assert.match(h.text(node), /URGENT · 紧急/);
+  for (const flag of ['priority', 'urgent']) {
+    const node = h.run(`messageNode({kind:'dm',id:99,created:1,from_contact:'u2',to_contact:'u1',
+      from:'opus-1',body:'stop',${flag}:true,attachments:[]}, {continued:true})`);
+    assert.match(h.text(node), /PRIORITY · 优先关注/);
+  }
 });
 
 test('DM search matches stable address, session title and harness; empty results are explicit', () => {

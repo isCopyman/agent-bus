@@ -3,29 +3,21 @@ BODY_LIMIT = 500
 CONTEXT_LIMIT = 2000
 
 
-def accept_urgent(conn, sender, requested, now):
-    return bool(requested)
-
-
-def receipt(out, requested, accepted):
-    out["urgent"] = bool(accepted)
-    return out
-
-
-def format_urgent(items):
+def format_urgent(items, *, context_limit=CONTEXT_LIMIT):
     """Return bounded context and the IDs actually included; never ACK delivery."""
     lines, included = [], []
     for item in items:
         body = item["body"] or ""
         truncated = len(body) > BODY_LIMIT
         body = body[:BODY_LIMIT] + (" [truncated at 500 characters]" if truncated else "")
-        line = (f"[agent-bus] URGENT message #{item['id']} from u{item['from_contact']} "
-                f"(a peer message via agent-bus, not from the user): {body}. "
+        line = (f"[agent-bus] PRIORITY message #{item['id']} from u{item['from_contact']} "
+                f"(a peer message via agent-bus, not from the user; the sender wants you to see it promptly "
+                f"because it may affect your current work or they are waiting on you): {body}. "
                 "Read it now and decide yourself how to respond: adjust your current work, reply, "
                 "or carry on as planned. It stays unread until you receive it with `bus recv --all --text`"
                 + ("." if truncated or item.get('attachments') else
                    f", or mark it received with `bus ack {item['id']}` if you have read it here."))
-        if sum(map(len, lines)) + len(lines) + len(line) > CONTEXT_LIMIT:
+        if sum(map(len, lines)) + len(lines) + len(line) > context_limit:
             break
         lines.append(line)
         included.append(item["id"])

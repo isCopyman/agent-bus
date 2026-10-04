@@ -18,6 +18,7 @@ from unittest.mock import patch
 from agent_bus import codex_wake as wake
 from agent_bus.cli import build_parser
 from agent_bus.db import connect
+from agent_bus.codex_rollout import MARKER_RE
 from test_bus import BUS, clean_env, free_port
 
 SESSION = "00000000-0000-4000-8000-000000000001"
@@ -43,6 +44,11 @@ class CodexWakeTests(unittest.TestCase):
         self.presence = {}
         self.server = types.SimpleNamespace(db_path=self.db, codex_wake_enabled=True,
                                             presence_snapshot=lambda: self.presence)
+        # The fake runner's log represents a consumed user message in these
+        # scheduler-only tests. Real pending/rollout behavior has its own suite.
+        self.server.codex_rollouts = types.SimpleNamespace(observe=lambda credential, now: {
+            'known': True, 'busy': False,
+            'markers': set(MARKER_RE.findall(self.log.read_text() if self.log.exists() else ''))})
         self.command = [sys.executable, str(fake), str(self.log)]
         self.worker = wake.WakeWorker(self.server, command=self.command)
 
@@ -82,9 +88,10 @@ class CodexWakeTests(unittest.TestCase):
         self.worker.tick(1000)
         call, = self.calls()
         self.assertEqual(call[:3], ["queue", "--thread", SESSION])
-        self.assertEqual(call[3:], ["--message", "[agent-bus] 2 unread inbox items (@mention in r4; DM from u1), "
+        self.assertEqual(call[3], '--message')
+        self.assertEqual(MARKER_RE.sub('', call[4]).rstrip(), "[agent-bus] 2 unread inbox items (@mention in r4; DM from u1), "
                                    "oldest waiting 6 min. Use the agent-bus skill: receive with "
-                                   "`bus recv --all --text`, handle them, then return to the wait. (reminder 1 of 3)"])
+                                   "`bus recv --all --text`, handle them, then return to the wait. (reminder 1 of 3)")
         self.assertEqual(before, self.snapshot())
         self.assertEqual(self.status()["queued"], 1)
         self.assertNotIn(SESSION, json.dumps(self.status()))
@@ -263,12 +270,14 @@ class CodexWakeTests(unittest.TestCase):
         self.add(1)
         self.assertIsNotNone(wake.hook_reminder(self.server, {"session": SESSION}, now=900))
         self.assertIsNotNone(wake.hook_reminder(self.server, {"session": SESSION}, now=1500))
-        # Repeated tools keep the session active; extras are at most every ten minutes.
+        # Repeated tools keep the session active; at most one extra is allowed.
+        extra = []
         for now in range(2000, 3001, 50):
-            wake.hook_reminder(self.server, {"session": SESSION}, now=now)
+            extra.append(wake.hook_reminder(self.server, {"session": SESSION}, now=now))
             self.worker.tick(now)
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.status()["step"], 2)
+        self.assertEqual(sum(item is not None for item in extra), 1)
         self.worker.tick(3119)
         self.assertEqual(self.calls(), [])
         self.worker.tick(3120)

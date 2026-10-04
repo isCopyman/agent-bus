@@ -940,7 +940,7 @@ function messageNode(item, { continued = false, chat = true } = {}) {
   if (continued) gutter.append(make("time", "gutter-time", formatTime(item.created, "clock")));
   else gutter.append(contactAvatar(item.from_contact, item.from || item.from_contact));
   const content = make("div", "message-content");
-  if (item.urgent) content.append(make("span", "chip danger", "URGENT · 紧急"));
+  if (item.priority || item.urgent) content.append(make("span", "chip danger", "PRIORITY · 优先关注"));
   if (!continued) {
     const head = make("div", "message-head");
     const inRoomScope = item.kind === "room" && item.room === $("#room-filter").value;

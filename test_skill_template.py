@@ -25,7 +25,7 @@ class SkillTemplateTests(unittest.TestCase):
                 self.assertTrue((root / "references" / name).is_file())
 
     def test_urgent_examples_actually_send_and_only_mention_target(self):
-        examples = re.findall(r"^bus (?:send|post) .*--urgent.*$", SKILL_MD, re.M)
+        examples = re.findall(r"^bus (?:send|post) .*--priority.*$", SKILL_MD, re.M)
         self.assertEqual(len(examples), 2)
         with tempfile.TemporaryDirectory() as directory:
             db = str(Path(directory) / "bus.db")

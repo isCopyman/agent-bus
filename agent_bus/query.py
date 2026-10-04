@@ -213,6 +213,7 @@ def _decorate(conn, rows):
             "created": row["created"],
             "body": row["body"],
             "urgent": bool(row["urgent"]),
+            "priority": bool(row["urgent"]),
             "from_contact": f"u{row['from_contact']}" if row["from_contact"] else None,
             "from": sender["display_name"] if sender else None,
             "from_retired": bool(sender and sender["retired_at"] is not None),

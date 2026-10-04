@@ -374,7 +374,9 @@ reminder is due (see below). Hints contain counts/routes and a short skill-use
 suggestion, never message bodies or titles. They never receive/lease/ACK anything,
 clear debts, or enrol contacts.
 Unbound sessions, malformed input, timeouts, and network/configuration failures
-are silent and exit successfully. Bus commands and wait-control calls are skipped.
+are silent and exit successfully. Bus commands and wait-control calls emit no
+context but record hook activity, so a just-enrolled busy session is not mistaken
+for an idle queue target. They do not reserve submission or reminder steps.
 The daemon's advisory active-receive observation also suppresses hints.
 
 The client shares a nonblocking lock, 5-second throttle, and notification watermark
@@ -384,7 +386,7 @@ URL and session, and contain no raw session credentials. Binding changes reset
 the watermark. The hook has a 1.5-second internal budget and a 2-second configured
 timeout. It uses one authenticated `/v1/hooks/peek` request rather than the normal
 CLI preflight/command/attachment path. Ordinary hints leave the main DB read-only;
-urgent submission evidence is written to the main DB without consuming inboxes. The
+priority submission evidence is written to the main DB without consuming inboxes. The
 Codex reminder sidecar records hook activity and shared reminder steps. The
 immediate hint still uses a per-new-ID watermark, independent of the timed
 reminder counter. Reply debts and follow coalescing never trigger these hints.
@@ -410,37 +412,43 @@ cannot act as the parent contact. Grok's inherited Claude hooks are deliberately
 silent for its camelCase payloads in this MVP; only Codex/Claude snake_case input
 is supported. Identity comes from the actual session ID, not a `source` label.
 
-### Urgent corrections and interruptions
+### Priority messages
 
-Use `bus send --urgent` for a correction, stop instruction, or closely related
-follow-up that changes the recipient's current work, not ordinary progress or
-results. `bus post --urgent --mention uN` requires an actual mention and only
+Use `bus send --priority` for a closely related supplement to assigned work, a
+stop/direction change, changes affecting the recipient's code in progress, or
+when you are blocked waiting for their answer. Do not use it for ordinary progress,
+results, or questions that can wait. State urgency and the desired action in the
+body. `bus post --priority --mention uN` requires an actual mention and only
 marks the mentioned recipients' inbox items urgent. Schema 8 persists the flag
 in both ledgers and inbox; old records migrate as ordinary. Recv/history/UI show
-`URGENT`. There is no sender quota. The recipient decides whether to adjust work,
+`PRIORITY`. There is no sender quota. The recipient decides whether to adjust work,
 reply, or carry on as planned; this is not an unconditional interruption order.
+`--urgent` remains a hidden alias for one compatibility version. JSON adds
+`priority` while retaining `urgent`; database column names remain unchanged.
 
-For Codex recipients, the next hook may include urgent body text (at most 500
+For Codex recipients, the next hook may include priority body text (at most 500
 characters per message, with a truncation marker; at most 2000 characters total).
 The context explicitly calls it **a peer message via agent-bus, not from the
 user**. There are no attachments or titles in the injection.
-Urgent-only probes bypass the ordinary five-second hint throttle, so the next
+Priority-only probes bypass the ordinary five-second hint throttle, so the next
 tool/prompt hook can notice an interrupt without repeating ordinary hints.
 If no hook was seen
 for 120 seconds, the daemon attempts immediate queue delivery instead, without
-the five-minute delay. Successful HTTP urgent sends signal the worker; the
-30-second scan remains a fallback. Each inbox ID is attempted once across
+the five-minute delay. Successful HTTP priority sends signal the worker; the
+30-second scan remains a fallback. Successful or uncertain inbox IDs are not retried across
 hook and queue, separately from the ordinary staircase and without spending a
-step. Further unread reminders use the ordinary rules. Larger urgent batches
+step. Further unread reminders use the ordinary rules. Larger priority batches
 are spread over subsequent hooks/scans. Active recv waits suppress injection.
 
 Submission is **not receipt**: it never claims, ACKs, or clears a message.
 `queued` proves queue acceptance, and `hook-returned` proves the server returned
 context, not that the model read it. Main-DB `urgent_deliveries` stores item ID,
 channel, submission time, outcome (`ok/failed/uncertain`), and truncation. A
-crash/timeout is uncertain and does not provoke blind urgent retries.
-After personally reading a full urgent context, the recipient may `bus ack <id>`:
-only their own urgent item with a successful, untruncated submission qualifies.
+crash/timeout is uncertain and does not provoke blind priority retries. An explicit
+failure can be reclaimed by a later hook (preferred while active) or queue scan;
+it must not permanently suppress the full priority context.
+After personally reading a full priority context, the recipient may `bus ack <id>`:
+only their own priority item with a successful, untruncated submission qualifies.
 This records `ack_method=hook-shown` (agent self-attestation); normal client ACK
 records `recv`. Neither clears reply debt. Truncated context or any attachments
 require recv; attachment-bearing messages omit the shorthand ACK hint and reject
@@ -448,17 +456,17 @@ it with `attachment-requires-recv` so files cannot be silently skipped.
 If not ACKed, recv still includes the full body and an Earlier sent via hook/queue
 annotation, so the agent can avoid duplicate actions without losing full context.
 UI details and history receipts distinguish submission evidence from ACK.
-Non-Codex recipients receive the urgent marker only.
-The queue switch also disables urgent queue wake; immediate urgent hook context,
+Non-Codex recipients receive the priority marker only.
+The queue switch also disables priority queue wake; immediate priority hook context,
 like immediate ordinary hook hints, is independent of scheduled-wake preferences.
-The sidecar stores preferences and reminder scheduling, not urgent receipt facts
+The sidecar stores preferences and reminder scheduling, not priority receipt facts
 or bodies. Crash/timeout ambiguity may lose a hint, not the durable message.
 
 Codeg-managed Codex contacts should use `bus contacts wake off`: external queue
 may bypass Codeg pause/scheduling or conflict with another app-server thread writer.
 There is no automatic managed-session detection. This switch does not disable
 immediate hooks; disable the bus plugin for that runtime if double ingress is
-unwanted. This includes urgent body context: pausing Codeg does not pause Bus
+unwanted. This includes priority body context: pausing Codeg does not pause Bus
 hooks. Strict pause semantics require disabling that runtime's Bus hooks too.
 ACP plugin loading and queue instance routing are deferred validation,
 not guaranteed by the Desktop-only wake experiment.
@@ -476,13 +484,12 @@ the daemon uses `codex queue`. A shared sidecar transaction prevents the two
 channels from spending the same step. Concurrent immediate and scheduled hook
 hints are combined into one context message (only the due scheduled step counts).
 
-**Step 3 is queue-only.** While hooks remain active it stays unspent; due hook
-reminders may continue at most every 10 minutes without consuming step 3. When
+**Step 3 is queue-only.** While hooks remain active it stays unspent; at most ONE
+extra hook reminder is allowed after 10 minutes, without consuming step 3. When
 hooks stop for 120 seconds and mail remains unread, the daemon spends the final
 step with queue, then stops. New-ID immediate hook hints remain independent.
-Thus three counted steps are not a hard cap on all hints: extra hook reminders
-can continue while the third step waits for idle. Do not describe this as at most
-three total reminders, or equate it with Codeg's separate reminder budget.
+The episode has a hard budget of three counted steps plus one extra hook; new-ID
+hints and priority body submissions are independent, not counted here.
 Active recv waits, plus a 5-second grace between wait slices, suppress scheduled
 hints. No extra reminders are added for already-read but unanswered requests:
 Stop/`recv --wait`/`owed` already cover those.
@@ -495,6 +502,20 @@ or postpone reminders. The first reminder base is max(oldest pending creation,
 binding creation). Recent hook activity selects the channel only.
 The old queue watermark, fixed 600-second cooldown, and
 single-unanswered-wake gate are no longer used.
+
+Before either scheduled or priority queue submission, the daemon reads the exact
+thread's local `CODEX_HOME/sessions/**/rollout-*-<thread>.jsonl`. An unmatched
+`task_started` (until corresponding `task_complete`/`turn_aborted`) or a write
+within 120 seconds defers queue without spending its budget. Large logs are read
+incrementally; incomplete scans conservatively defer queue too. Missing/unreadable
+logs fall back to the existing activity rules, not an invented liveness claim.
+Each queue message has a short trailing `[bus:q:...]` marker. The sidecar keeps
+one pending marker per binding across daemon restarts; only its appearance in a
+rollout user message releases that gate. Queue success/timeout without confirmed
+consumption blocks further queueing, even if the log is unavailable. Explicit
+queue failure releases the reservation for retry. No transcript bodies or raw
+session credentials are stored in the sidecar. Already queued old reminders are
+not removed by this change. These guards do not establish Codeg compatibility.
 
 Only active Codex contacts participate in scheduled reminders. Queue additionally
 requires a full session UUID on the daemon's machine (or no recorded machine).

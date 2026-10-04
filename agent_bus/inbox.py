@@ -52,6 +52,7 @@ def _item_dict(conn, row, project=None):
         "to": recipient, "from": sender,
         "body": row["body"], "created": row["created"],
         "urgent": bool(row["urgent"]),
+        "priority": bool(row["urgent"]),
     }
     if "dm_id" in row.keys() and row["dm_id"] is not None:
         out["dm_id"] = row["dm_id"]
@@ -235,8 +236,7 @@ def cmd_send(conn, args):
         return {"ok": False, "error": "attachment-not-found", "detail": str(exc)}
     needs_reply = 0 if (args.notify or (args.reply_to and not args.force_needs_reply)) else 1
     created = _now()
-    from .urgent import accept_urgent, receipt
-    urgent = accept_urgent(conn, actor["contact_id"], getattr(args, "urgent", False), created)
+    urgent = bool(getattr(args, "urgent", False))
     reply_to_dm = ((original["dm_id"] or original["id"])
                    if args.reply_to else None)
     dm_cur = conn.execute(
@@ -255,8 +255,7 @@ def cmd_send(conn, args):
     item = {"to": _contact_label(conn, target["id"], target_room),
             "to_contact": f"u{target['id']}", "msgid": cur.lastrowid,
             "dm_id": dm_cur.lastrowid}
-    out = {"ok": True, "sent": [item]}
-    receipt(out, getattr(args, "urgent", False), urgent)
+    out = {"ok": True, "sent": [item], "priority": urgent, "urgent": urgent}
     try:
         presence = json.loads(os.environ.get("BUS_PRESENCE_SNAPSHOT", "{}"))
     except json.JSONDecodeError:

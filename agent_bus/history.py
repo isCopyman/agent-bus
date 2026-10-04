@@ -323,6 +323,7 @@ def _message(conn, row, attachments):
               "created": row["created"], "from": contact(row["from_contact"]),
               "body": row["body"], "attachments": attachments,
               "urgent": bool(row["urgent"]),
+              "priority": bool(row["urgent"]),
               "reply_to": f"{prefix}:{row['reply_id']}" if row["reply_id"] is not None else None}
     if row["kind"] == "dm":
         result["to"] = contact(row["to_contact"])

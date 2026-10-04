@@ -149,7 +149,7 @@ class HookNotifyTests(unittest.TestCase):
             conn.execute("UPDATE inbox_items SET urgent=1 WHERE id=20")
         before = self.snapshot()
         first = self.call()
-        self.assertIn("URGENT message #20", first.stdout)
+        self.assertIn("PRIORITY message #20", first.stdout)
         self.assertIn("DO_NOT_INJECT_BODY", first.stdout)  # Explicit --urgent exception only.
         self.assertNotIn("DO_NOT_INJECT_MENTION", first.stdout)
         self.assertIn("not from the user", first.stdout)
@@ -159,7 +159,7 @@ class HookNotifyTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE inbox_items SET urgent=1 WHERE id=21")
         second = self.call()
-        self.assertIn("URGENT message #21", second.stdout)
+        self.assertIn("PRIORITY message #21", second.stdout)
         self.assertIn("DO_NOT_INJECT_MENTION", second.stdout)
         self.assertEqual(self.call().stdout, "")
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
@@ -175,7 +175,7 @@ class HookNotifyTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
             conn.execute('UPDATE inbox_items SET urgent=1 WHERE id=20')
-        self.assertIn('URGENT message #20', self.call().stdout)
+        self.assertIn('PRIORITY message #20', self.call().stdout)
         response = subprocess.run([sys.executable, BUS, 'ack', '20', '--session', 'test01-session'],
                                   env=self.env, capture_output=True, text=True, encoding='utf-8', timeout=10)
         self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
@@ -183,6 +183,34 @@ class HookNotifyTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db)) as conn:
             self.assertIsNotNone(conn.execute('SELECT acked_at FROM inbox_items WHERE id=20').fetchone()[0])
             self.assertIsNone(conn.execute('SELECT acked_at FROM inbox_items WHERE id=21').fetchone()[0])
+
+    def test_whoami_tool_records_activity_and_next_tool_injects_urgent(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
+        self.server.codex_wake_enabled = True
+        self.assertEqual(self.call(payload=self.payload(tool_input={'command': 'bus whoami'})).stdout, '')
+        with contextlib.closing(codex_wake.open_state(self.db)) as state:
+            observed = state.execute('SELECT hook_seen_at FROM reminders WHERE contact_id=1').fetchone()[0]
+        self.assertIsNotNone(observed)
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('UPDATE inbox_items SET urgent=1 WHERE id=20')
+        with patch.object(codex_wake, 'queue_hint', return_value='failed') as queue:
+            codex_wake.WakeWorker(self.server).tick(observed + 40)
+            queue.assert_not_called()
+        self.assertIn('PRIORITY message #20', self.call().stdout)
+
+    def test_old_failed_queue_record_does_not_block_later_real_hook(self):
+        self.server.codex_wake_enabled = True
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
+            conn.execute('UPDATE inbox_items SET urgent=1 WHERE id=20')
+        with patch.object(codex_wake, 'queue_hint', return_value='failed') as queue:
+            codex_wake.WakeWorker(self.server).tick()
+            self.assertEqual(queue.call_count, 1)
+        self.assertEqual(self.call(payload=self.payload(tool_input={'command': 'bus whoami'})).stdout, '')
+        self.assertIn('PRIORITY message #20', self.call().stdout)
+        # A repeated successful submission is still suppressed (ordinary hint may follow).
+        self.assertNotIn('PRIORITY message #20', self.call().stdout)
 
     def test_parallel_project_global_duplicates_emit_at_most_once(self):
         processes = [subprocess.Popen([sys.executable, BUS, "hook-context", "--event", "tool"],

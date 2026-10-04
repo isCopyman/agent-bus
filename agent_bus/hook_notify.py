@@ -35,7 +35,7 @@ def peek(conn, request, *, waiting=()):
         after = 0
     out = {"ok": True, "protocol": PROTOCOL_VERSION, "bound": True,
            "binding": binding, "after": after, "count": 0, "samples": []}
-    if actor["contact_id"] in waiting:
+    if actor["contact_id"] in waiting or request.get('activity_only'):
         return out
     predicate = ("to_contact=? AND id>? AND kind IN ('dm','mention') "
                  "AND acked_at IS NULL AND abandoned_at IS NULL "
@@ -146,8 +146,7 @@ def _notify(args, payload, deadline):
         return None
     if payload.get("hook_event_name") not in (None, EVENTS[args.event]):
         return None
-    if args.event == "tool" and _bus_tool(payload):
-        return None
+    activity_only = args.event == "tool" and _bus_tool(payload)
     supplied = payload.get("session_id") or getattr(args, "session", None)
     if not isinstance(supplied, str) or not 6 <= len(supplied) <= 1024:
         return None
@@ -173,12 +172,12 @@ def _notify(args, payload, deadline):
         now = time.time()
         checked = state.get("checked_at")
         throttled = isinstance(checked, (int, float)) and 0 <= now - checked < THROTTLE_SECONDS
-        if not throttled:
+        if not throttled and not activity_only:
             state["checked_at"] = now
         _save(path, state)  # Failures are throttled too; no message watermark advances.
         request = {"client_protocol": PROTOCOL_VERSION, "session": supplied,
                    "after": state.get("after", 0), "binding": state.get("binding"),
-                   "urgent_only": throttled}
+                   "urgent_only": throttled, "activity_only": activity_only}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -188,6 +187,8 @@ def _notify(args, payload, deadline):
         if (not isinstance(result, dict) or not result.get("ok")
                 or result.get("protocol") != PROTOCOL_VERSION or time.monotonic() >= deadline):
             return None
+        if activity_only:
+            return None  # Activity selects channel, never emits or consumes a hint.
         if not result.get("bound"):
             _save(path, {"checked_at": now})
             return None
