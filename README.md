@@ -395,7 +395,16 @@ bus serve --no-codex-wake    # global off for this daemon launch
 Both global and contact switches default to on. `bus doctor` reports the daemon's
 global `codex_wake_enabled` flag; a contact preference alone does not guarantee
 that wake is available. Each contact gets at most one attempt per 10 minutes,
-including failures. The daemon discards subprocess stdout/stderr, enforces a
+including failures. In addition, **at most one unanswered wake** is allowed per
+binding: after a queued wake, new mail cannot cause more queue messages until
+the contact's `last_activity_at` (stored as `contacts.last_seen`) or an inbox
+receive/ACK timestamp is strictly later than the attempted time. Read-only
+status queries and peeks do not count. `bus contacts wake status` exposes
+`waiting_for_response`; rebinding clears this gate but retains the cooldown.
+Timeouts and crash-left reservations conservatively count as unanswered because
+the queue result is uncertain; known failures that did not queue do not. There
+is no queue cancellation: activity is response evidence, not proof the previous
+hint was consumed. The daemon discards subprocess stdout/stderr, enforces a
 10-second timeout, and records only fixed failure codes/counters. Missing Codex,
 unsupported Windows wrappers, failures, and timeouts produce no repeated logs.
 On Windows the npm native binary or a PATH `codex.exe` is required; no shell or
@@ -409,7 +418,7 @@ The watermark is reserved **before** invoking Codex, even on failure: a crash or
 timeout cannot make the same batch repeatedly queue. This is best-effort,
 at-most-one attempt per binding/batch, not exactly-once delivery. Older IDs that
 later lose their lease, failed batches, and re-deliveries below the watermark
-do not retry; newer IDs can trigger after cooldown. Rebinding resets the message
+do not retry; newer IDs can trigger after cooldown once the response gate is clear. Rebinding resets the message
 watermark but preserves the contact cooldown and preference.
 
 Limitations: a Desktop conversation observed open and idle can resume after a

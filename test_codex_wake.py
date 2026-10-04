@@ -115,6 +115,7 @@ class CodexWakeTests(unittest.TestCase):
         self.add(2)
         worker.tick(1599)
         self.assertEqual(len(self.calls()), 1)
+        self.execute("UPDATE contacts SET last_seen=1500 WHERE id=1")
         worker.tick(1600)
         self.assertEqual(len(self.calls()), 2)
         self.assertIn("1 new inbox", self.calls()[-1][-1])
@@ -162,6 +163,66 @@ class CodexWakeTests(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.worker.tick(1600)
         self.assertEqual(self.calls()[-1][2], NEW_SESSION)
+
+    def test_unanswered_wake_blocks_new_mail_across_restart(self):
+        self.add(1)
+        self.assertFalse(self.preference("status")["waiting_for_response"])
+        self.worker.tick(1000)
+        self.add(2)
+        restarted = wake.WakeWorker(self.server, command=self.command)
+        for now in (1600, 2200, 10000):
+            restarted.tick(now)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertTrue(self.preference("status")["waiting_for_response"])
+        self.assertEqual(self.status()["watermark"], 1)
+
+    def test_activity_or_ack_or_recv_rearms_but_equal_time_does_not(self):
+        for activity in ("last_seen", "acked_at", "claimed_at"):
+            with self.subTest(activity=activity):
+                # Independent fixture for each source of response evidence.
+                self.execute("DELETE FROM inbox_items")
+                self.execute("UPDATE contacts SET last_seen=1 WHERE id=1")
+                with contextlib.closing(wake.open_state(self.db)) as state:
+                    state.execute("DELETE FROM attempts")
+                    state.commit()
+                self.add(1)
+                self.worker.tick(1000)
+                self.add(2)
+                table = "contacts" if activity == "last_seen" else "inbox_items"
+                self.execute(f"UPDATE {table} SET {activity}=1000 WHERE id=1")
+                self.assertTrue(self.preference("status")["waiting_for_response"])
+                self.execute(f"UPDATE {table} SET {activity}=1001 WHERE id=1")
+                self.assertFalse(self.preference("status")["waiting_for_response"])
+                before = len(self.calls())
+                self.worker.tick(1600)
+                self.assertEqual(len(self.calls()), before + 1)
+                self.assertTrue(self.preference("status")["waiting_for_response"])
+
+    def test_rebinding_clears_unanswered_gate(self):
+        self.add(1)
+        self.worker.tick(1000)
+        old = self.status()
+        self.assertTrue(self.preference("status")["waiting_for_response"])
+        self.execute("UPDATE contact_bindings SET released_at=1001")
+        self.execute("INSERT INTO contact_bindings(credential,contact_id,bound_at) VALUES(?,1,1001)", (NEW_SESSION,))
+        with contextlib.closing(connect(self.db)) as conn:
+            binding = conn.execute("SELECT id FROM contact_bindings WHERE released_at IS NULL").fetchone()[0]
+            self.assertFalse(wake.waiting_for_response(conn, 1, binding, old))
+
+    def test_uncertain_queue_blocks_but_known_failure_does_not(self):
+        self.add(1)
+        with patch.object(wake, "queue_hint", return_value="timeout"):
+            self.worker.tick(1000)
+        self.assertTrue(self.preference("status")["waiting_for_response"])
+        self.add(2)
+        self.worker.tick(1600)
+        self.assertEqual(self.calls(), [])
+        with contextlib.closing(wake.open_state(self.db)) as state:
+            state.execute("UPDATE attempts SET result='unavailable'")
+            state.commit()
+        self.assertFalse(self.preference("status")["waiting_for_response"])
+        self.worker.tick(1600)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_failure_is_silent_persistent_and_not_retried(self):
         self.add(1)
@@ -260,6 +321,7 @@ class CodexWakeTests(unittest.TestCase):
                                         capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout)["codex_wake_enabled"], enabled)
+                self.assertFalse(json.loads(result.stdout)["waiting_for_response"])
                 self.assertNotIn(SESSION.encode(), result.stdout + result.stderr)
             self.assertEqual(before, self.snapshot())
         finally:

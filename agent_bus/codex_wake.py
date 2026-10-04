@@ -43,6 +43,26 @@ def open_state(db_path):
     return conn
 
 
+def waiting_for_response(conn, contact, binding, attempt):
+    """A successful or uncertain queue attempt needs subsequent bus activity.
+
+    last_activity_at is the public name for contacts.last_seen. Status/peek are
+    deliberately read-only and cannot themselves release this gate.
+    """
+    if (attempt is None or attempt["binding_id"] != binding
+            or attempt["result"] not in ("queued", "reserved", "timeout")):
+        return False
+    since = attempt["attempted_at"]
+    activity = conn.execute("SELECT 1 FROM contacts WHERE id=? AND last_seen>?",
+                            (contact, since)).fetchone()
+    if activity:
+        return False
+    received = conn.execute("SELECT 1 FROM inbox_items WHERE to_contact=? "
+                            "AND (acked_at>? OR claimed_at>?) LIMIT 1",
+                            (contact, since, since)).fetchone()
+    return received is None
+
+
 def cmd_preference(conn, args):
     from .identity import actor_error, binding_matches
     error = actor_error(conn, args)
@@ -58,11 +78,16 @@ def cmd_preference(conn, args):
             state.commit()
         row = state.execute("SELECT enabled FROM preferences WHERE contact_id=?",
                             (actor["contact_id"],)).fetchone()
-        attempt = state.execute("SELECT watermark,attempted_at,attempts,failures,queued,result "
+        attempt = state.execute("SELECT binding_id,watermark,attempted_at,attempts,failures,queued,result "
                                 "FROM attempts WHERE contact_id=?", (actor["contact_id"],)).fetchone()
+        pending = waiting_for_response(conn, actor["contact_id"], actor["binding_id"], attempt)
+        public_attempt = dict(attempt) if attempt else None
+        if public_attempt:
+            public_attempt.pop("binding_id")
         return {"ok": True, "contact": f"u{actor['contact_id']}",
                 "codex_wake_enabled": bool(row[0]) if row else True,
-                "last_attempt": dict(attempt) if attempt else None,
+                "waiting_for_response": pending,
+                "last_attempt": public_attempt,
                 "note": "contact preference; daemon global switch and Codex availability also apply"}
     finally:
         state.close()
@@ -181,6 +206,9 @@ class WakeWorker:
                 pref = state.execute("SELECT enabled FROM preferences WHERE contact_id=?", (contact,)).fetchone()
                 old = state.execute("SELECT * FROM attempts WHERE contact_id=?", (contact,)).fetchone()
                 if (pref and not pref[0]) or (old and now - old["attempted_at"] < COOLDOWN):
+                    state.rollback()
+                    continue
+                if waiting_for_response(conn, contact, binding, old):
                     state.rollback()
                     continue
                 after = old["watermark"] if old and old["binding_id"] == binding else 0
