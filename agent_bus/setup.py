@@ -24,7 +24,8 @@ def _setup_targets(kind, scope, cwd=None, home=None):
             }
         return {
             "claude": os.path.join(user_home, ".claude", "settings.json"),
-            "codex": os.path.join(user_home, ".codex", "hooks.json"),
+            "codex": os.path.join((os.environ.get('CODEX_HOME') if home is None else None)
+                                  or os.path.join(user_home, '.codex'), 'hooks.json'),
         }
     raise ValueError(f"unknown setup target kind: {kind}")
 
@@ -96,7 +97,6 @@ def _merge_hook(entries, command, *, timeout=15):
 
 
 def cmd_setup_hooks(args):
-    scope = args.scope or "project"
     if args.skill_path:
         return {"ok": False, "error": "skill-path-with-hooks",
                 "detail": "--skill-path only applies when installing SKILL.md"}
@@ -105,29 +105,8 @@ def cmd_setup_hooks(args):
         return {"ok": False, "error": "hook-runner-not-found",
                 "detail": "'bus' is not visible on PATH for this runtime/user",
                 "hint": "install agent-bus in the hook runtime, then rerun setup --hooks"}
-    selected = [name for name in ("claude", "codex") if getattr(args, name)] \
-        or ["claude", "codex"]
-    targets = _setup_targets("hook", scope)
-    results = {}
-    for vendor in selected:
-        path = targets[vendor]
-        config = {}
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as stream:
-                config = json.load(stream)
-        hooks = config.setdefault("hooks", {})
-        changed = False
-        for event, command in CLAUDE_HOOK.items():
-            hooks[event], event_changed = _merge_hook(
-                hooks.get(event), command, timeout=2 if event in ("PostToolUse", "UserPromptSubmit") else 15)
-            changed = changed or event_changed
-        _write_json(path, config)
-        result = {"path": path, "added": changed}
-        if vendor == "codex":
-            result["note"] = "review and trust new or changed hooks via /hooks inside Codex; installation does not grant trust"
-        results[vendor] = result
-    return {"ok": True, "scope": scope, "hooks": results, "runner": runner,
-            "note": "hooks resolve contacts from the current session; no room is hard-coded"}
+    from .codex_plugin import install
+    return install(args)
 
 
 def cmd_setup(args):

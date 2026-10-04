@@ -23,6 +23,9 @@ class UninstallTests(unittest.TestCase):
                                                        home=str(self.root / "home")))
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        plugin_paths = patch('agent_bus.codex_plugin.paths', return_value=(self.root / 'home' / '.codex', self.root / 'home' / '.agent-bus' / 'codex-plugin'))
+        plugin_paths.start()
+        self.addCleanup(plugin_paths.stop)
 
     def hook_path(self, scope="global", vendor="codex"):
         return Path(setup._setup_targets("hook", scope)[vendor])

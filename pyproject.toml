@@ -5,7 +5,7 @@ description = "durable contact, direct-message, and room bus for agent collabora
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.9"
-dependencies = []
+dependencies = ["tomlkit>=0.13,<1"]
 
 [project.scripts]
 bus = "agent_bus.cli:main"

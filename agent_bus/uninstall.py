@@ -70,17 +70,23 @@ def _write_atomic(path, data):
 def cmd_uninstall(args):
     from .setup import _setup_targets, _custom_skill_targets
     from .skill import REFERENCE_MD
-    scope = args.scope or ("project" if args.hooks else "global")
+    scope = args.scope or "global"
     selected = [name for name in ("claude", "codex") if getattr(args, name)] or ["claude", "codex"]
     if args.skill_path and (args.hooks or args.claude or args.codex):
         return {"ok": False, "error": "conflicting-uninstall-targets"}
     planned, skipped, cleanup = [], [], set()
+    plugin_plan = None
     try:
+        if scope == 'global' and 'codex' in selected and not args.skill_path:
+            from .codex_plugin import uninstall_plan
+            plugin_plan = uninstall_plan()
         # With --hooks remove hooks only; without it remove selected skills AND hooks.
         if not args.skill_path:
             targets = _setup_targets("hook", scope)
-            for vendor in selected:
-                path = targets[vendor]
+            hook_paths = [targets[vendor] for vendor in selected]
+            if scope == 'global' and 'codex' in selected:
+                hook_paths.append(_setup_targets('hook', 'project')['codex'])
+            for path in dict.fromkeys(hook_paths):
                 if not os.path.exists(path):
                     continue
                 if _linked(path) or _linked_parent(path):
@@ -130,6 +136,8 @@ def cmd_uninstall(args):
     except (OSError, ValueError, TypeError) as exc:
         return {"ok": False, "error": "uninstall-plan-failed", "detail": str(exc)}
     public = [{key: action[key] for key in ("action", "path", "count") if key in action} for action in planned]
+    if plugin_plan:
+        public.insert(0, plugin_plan)
     out = {"ok": True, "scope": scope, "dry_run": bool(args.dry_run), "planned": public,
            "skipped": skipped, "removed": [], "updated": [], "backups": []}
     if args.dry_run:
@@ -140,6 +148,13 @@ def cmd_uninstall(args):
         for action in planned:
             if action.get("expected") and _fingerprint(action["path"]) != action["expected"]:
                 raise ValueError("target changed after preview; retry uninstall")
+        if plugin_plan:
+            from .codex_plugin import uninstall
+            result = uninstall(plugin_plan)
+            out['plugin'] = result
+            if not result['ok']:
+                out.update(ok=False, error='uninstall-incomplete')
+                return out
         for action in planned:
             path = action["path"]
             base = os.path.dirname(action.get("root", path))

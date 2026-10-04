@@ -1310,10 +1310,15 @@ def cmd_serve(args):
 
 
 def cmd_doctor(args):
+    import importlib.util
+    plugin_toml = importlib.util.find_spec('tomlkit') is not None
     client = {"os": platform.system(), "python": platform.python_version(),
               "version": VERSION,
               "executable": shutil.which("bus") or os.path.abspath(sys.argv[0]),
-              "config": args.client_config_path}
+              "config": args.client_config_path,
+              "codex_plugin_setup": {"tomlkit_available": plugin_toml,
+                  "hint": None if plugin_toml else
+                  "Codex plugin install/uninstall requires tomlkit: python -m pip install tomlkit; ordinary bus commands remain usable"}}
     if args.url:
         token = _token_from_env_or_file(args.client_token_file)
         if not token:

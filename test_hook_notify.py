@@ -306,20 +306,23 @@ class HookNotifyTests(unittest.TestCase):
         for target in targets.values():
             Path(target).write_text(json.dumps(config))
         args = types.SimpleNamespace(scope="global", skill_path=None, claude=False, codex=False)
-        with patch("agent_bus.setup._setup_targets", return_value=targets), patch("agent_bus.setup.shutil.which", return_value="bus"):
+        from agent_bus import codex_plugin
+        plugin_home = Path(self.temp.name) / 'isolated-codex'
+        source = Path(self.temp.name) / 'source'
+        with patch("agent_bus.setup._setup_targets", return_value=targets), patch("agent_bus.setup.shutil.which", return_value="bus"), \
+                patch.object(codex_plugin, 'paths', return_value=(plugin_home, source)), \
+                patch.object(codex_plugin, '_preflight', return_value=['fake']), patch.object(codex_plugin, '_run', return_value=b'{}'):
             result = cmd_setup_hooks(args)
             second = cmd_setup_hooks(args)
-        self.assertIn("does not grant trust", result["hooks"]["codex"]["note"])
-        self.assertFalse(second["hooks"]["codex"]["added"])
+        self.assertIn("does not grant trust", result["note"])
+        self.assertTrue(second['ok'])
         for target in targets.values():
             content = Path(target).read_text()
             self.assertNotIn("trusted_hash", content)
             self.assertIn("user-owned-tool", content)
-            parsed = json.loads(content)
-            for event in ("PostToolUse", "UserPromptSubmit"):
-                hook = next(h for group in parsed["hooks"][event] for h in group["hooks"]
-                            if h["command"].startswith("bus hook-context"))
-                self.assertEqual(hook["timeout"], 2)
+        parsed = json.loads((source / 'plugins' / codex_plugin.PLUGIN / 'hooks' / 'hooks.json').read_text())
+        for event in ("PostToolUse", "UserPromptSubmit"):
+            self.assertEqual(parsed['hooks'][event][0]['hooks'][0]['timeout'], 2)
         mixed, _ = _merge_hook([{"hooks": [
             {"command": "bus hook-context --event tool --project old"}, {"command": "preserve-other"}]}],
             "bus hook-context --event tool", timeout=2)
