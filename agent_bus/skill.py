@@ -302,6 +302,8 @@ is queue-only: while hooks stay active, hook reminders can continue every ten
 minutes without spending it. After hooks stop for 120 seconds, the final queue
 wake can spend step three and then scheduled reminders stop. Active recv waits
 suppress both channels. Already-read reply debts get no new reminders here.
+Three counted steps are not a hard limit of three total hints: extra hooks may
+continue while step three waits for idle.
 
 `bus contacts wake status` reports reminder_step, next_reminder_at, stopped,
 last_channel, third_waiting_for_idle, and result. The global daemon switch and
@@ -347,6 +349,8 @@ prevent queue bypassing Codeg's pause/scheduler or conflicting with its thread
 writer. This does not disable immediate hooks; disable the bus plugin in that
 runtime as well if a single ingress is required. ACP/plugin and queue instance
 routing remain post-0.9.2 verification items; no automatic ownership detection.
+Codeg pause does not pause Bus hooks, including urgent body context; strict pause
+semantics require disabling that runtime's Bus hooks as well as queue wake.
 
 ## Uninstall setup-owned files
 

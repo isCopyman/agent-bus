@@ -458,7 +458,9 @@ Codeg-managed Codex contacts should use `bus contacts wake off`: external queue
 may bypass Codeg pause/scheduling or conflict with another app-server thread writer.
 There is no automatic managed-session detection. This switch does not disable
 immediate hooks; disable the bus plugin for that runtime if double ingress is
-unwanted. ACP plugin loading and queue instance routing are deferred validation,
+unwanted. This includes urgent body context: pausing Codeg does not pause Bus
+hooks. Strict pause semantics require disabling that runtime's Bus hooks too.
+ACP plugin loading and queue instance routing are deferred validation,
 not guaranteed by the Desktop-only wake experiment.
 
 ### Shared scheduled reminder policy
@@ -478,6 +480,9 @@ hints are combined into one context message (only the due scheduled step counts)
 reminders may continue at most every 10 minutes without consuming step 3. When
 hooks stop for 120 seconds and mail remains unread, the daemon spends the final
 step with queue, then stops. New-ID immediate hook hints remain independent.
+Thus three counted steps are not a hard cap on all hints: extra hook reminders
+can continue while the third step waits for idle. Do not describe this as at most
+three total reminders, or equate it with Codeg's separate reminder budget.
 Active recv waits, plus a 5-second grace between wait slices, suppress scheduled
 hints. No extra reminders are added for already-read but unanswered requests:
 Stop/`recv --wait`/`owed` already cover those.
