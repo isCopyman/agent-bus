@@ -19,6 +19,14 @@ import test_codex_wake as wake_tests
 
 
 class UrgentStorageTests(unittest.TestCase):
+    def test_priority_context_preserves_terminal_punctuation(self):
+        for ending in ('.', '!', '?', '。', '！', '？', ''):
+            with self.subTest(ending=ending):
+                body = 'use green instead' + ending
+                text, ids = format_urgent([{'id': 1, 'from_contact': 2, 'body': body + '  '}])
+                self.assertIn(body + ('' if ending else '.') + ' Read it now', text)
+                self.assertEqual(ids, [1])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -10,9 +10,11 @@ def format_urgent(items, *, context_limit=CONTEXT_LIMIT):
         body = item["body"] or ""
         truncated = len(body) > BODY_LIMIT
         body = body[:BODY_LIMIT] + (" [truncated at 500 characters]" if truncated else "")
+        body = body.rstrip()
+        punctuation = '' if body.endswith(('.', '!', '?', '。', '！', '？')) else '.'
         line = (f"[agent-bus] PRIORITY message #{item['id']} from u{item['from_contact']} "
                 f"(a peer message via agent-bus, not from the user; the sender wants you to see it promptly "
-                f"because it may affect your current work or they are waiting on you): {body}. "
+                f"because it may affect your current work or they are waiting on you): {body}{punctuation} "
                 "Read it now and decide yourself how to respond: adjust your current work, reply, "
                 "or carry on as planned. It stays unread until you receive it with `bus recv --all --text`"
                 + ("." if truncated or item.get('attachments') else

@@ -382,6 +382,10 @@ targets are preserved; removed content has reported recoverable backups outside
 skill discovery. Inspect skipped targets rather than broadening deletion.
 This does not remove bus data/the executable or stop the daemon. Other plugins'
 trust/configuration is preserved. Plugin recovery backups are reported separately.
+Unchanged plugin setup does not reinstall or create a backup. Successful setup or
+removal retains only the latest recognized plugin backup and reports permanently
+removed older copies; copy snapshots elsewhere if needed long-term. Failed setup
+preserves recovery copies. Unknown content and linked paths are not pruned.
 For backup/restore, include the reminder sidecar `<bus.db>.codex-wake.sqlite3`
 with the main database; it contains preferences and reminder episodes/counters.
 Priority submission evidence and ACK methods are in the main database.

@@ -1,6 +1,7 @@
 """All plugin tests use isolated CODEX_HOME/source/project directories."""
 import json
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -45,8 +46,15 @@ class PluginTests(unittest.TestCase):
             config.setdefault('marketplaces', {})[plugin.MARKETPLACE] = {'source': {'source': 'local', 'path': str(self.source)}}
         elif argv[:2] == ['plugin', 'add']:
             config.setdefault('plugins', {})[plugin.PLUGIN_ID] = {'enabled': True}
+            shutil.copytree(self.source / 'plugins' / plugin.PLUGIN,
+                            self.home / 'plugins' / 'cache' / plugin.MARKETPLACE / plugin.PLUGIN / plugin.VERSION,
+                            dirs_exist_ok=True)
         elif argv[:2] == ['plugin', 'remove']:
             config.get('plugins', {}).pop(plugin.PLUGIN_ID, None)
+            cache = self.home / 'plugins' / 'cache' / plugin.MARKETPLACE / plugin.PLUGIN
+            self.assertTrue(cache.resolve().is_relative_to(self.base.resolve()))
+            if cache.exists():
+                shutil.rmtree(cache)
         elif argv[:3] == ['plugin', 'marketplace', 'remove']:
             config.get('marketplaces', {}).pop(plugin.MARKETPLACE, None)
         self.config.write_text(tomlkit.dumps(config), encoding='utf-8')
@@ -87,6 +95,72 @@ class PluginTests(unittest.TestCase):
             self.assertFalse(self.setup('--hooks', '--codex')['ok'])
         self.assertEqual(self.config.read_bytes(), before)
         self.assertFalse(self.source.exists())
+
+    def test_noop_creates_no_backup_and_keeps_only_latest_owned_backup(self):
+        with patch.object(plugin, '_preflight', return_value=['fake']), patch.object(plugin, '_run', side_effect=self.fake):
+            first = self.setup('--hooks', '--codex')
+            self.assertTrue(first['ok'], first)
+            backup = Path(first['backup'])
+            stale = backup.parent / ('1' * 32)
+            shutil.copytree(backup, stale)
+            os.utime(stale, (1, 1))
+            unknown = backup.parent / ('2' * 32)
+            unknown.mkdir()
+            (unknown / 'user-notes.txt').write_text('preserve')
+            before = self.config.read_bytes()
+            self.calls.clear()
+            again = self.setup('--hooks', '--codex')
+            self.assertTrue(again['unchanged'], again)
+            self.assertEqual(again['backup'], str(backup))
+            self.assertEqual(again['removed_backups'], [str(stale)])
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.config.read_bytes(), before)
+            self.assertTrue(unknown.exists())
+            self.assertEqual(set(backup.parent.iterdir()), {backup, unknown})
+
+    def test_changed_source_replaces_backup_only_after_success(self):
+        with patch.object(plugin, '_preflight', return_value=['fake']), patch.object(plugin, '_run', side_effect=self.fake):
+            first = self.setup('--hooks', '--codex')
+            hooks = self.source / 'plugins' / plugin.PLUGIN / 'hooks' / 'hooks.json'
+            hooks.write_text('{"hooks": {}}')
+            changed = self.setup('--hooks', '--codex')
+            self.assertTrue(changed['ok'], changed)
+            self.assertNotEqual(first['backup'], changed['backup'])
+            self.assertFalse(Path(first['backup']).exists())
+            self.assertEqual(list(Path(changed['backup']).parent.iterdir()), [Path(changed['backup'])])
+            restored = Path(changed['backup']) / 'source' / 'plugins' / plugin.PLUGIN / 'hooks' / 'hooks.json'
+            self.assertEqual(json.loads(restored.read_text()), {'hooks': {}})
+
+    def test_failed_upgrade_retains_previous_recovery_backup(self):
+        with patch.object(plugin, '_preflight', return_value=['fake']), patch.object(plugin, '_run', side_effect=self.fake):
+            first = self.setup('--hooks', '--codex')
+        hooks = self.source / 'plugins' / plugin.PLUGIN / 'hooks' / 'hooks.json'
+        hooks.write_text('{"hooks": {}}')
+        def fail(command, argv, home):
+            self.fake(command, argv, home)
+            if argv[:2] == ['plugin', 'add']:
+                raise ValueError('simulated upgrade failure')
+        with patch.object(plugin, '_preflight', return_value=['fake']), patch.object(plugin, '_run', side_effect=fail):
+            failed = self.setup('--hooks', '--codex')
+        self.assertFalse(failed['ok'])
+        self.assertTrue(Path(first['backup']).exists())
+        self.assertTrue(Path(failed['backup']).exists())
+        self.assertEqual(json.loads(hooks.read_text()), {'hooks': {}})
+
+    def test_pruning_rejects_links_without_touching_external_target(self):
+        base = self.home / 'agent-bus-setup-backups'
+        base.mkdir()
+        outside = self.base / 'outside'
+        outside.mkdir()
+        (outside / 'config.toml').write_text('keep')
+        target = base / ('3' * 32)
+        target.mkdir()
+        (target / 'config.toml').write_text('keep')
+        with patch.object(plugin, '_linked', side_effect=lambda path: Path(path) == target):
+            with self.assertRaises(ValueError):
+                plugin._prune_backups(self.home)
+        self.assertTrue(target.exists())
+        self.assertEqual((outside / 'config.toml').read_text(), 'keep')
 
     def test_missing_tomlkit_has_actionable_error_without_affecting_normal_setup(self):
         with patch.object(plugin, 'tomlkit', None):
@@ -136,6 +210,7 @@ class PluginTests(unittest.TestCase):
         with patch.object(plugin, 'codex_command', return_value=self.native):
             again = self.setup('--hooks', '--codex')
         self.assertTrue(again['ok'], again)
+        self.assertTrue(again['unchanged'], again)
         plan = plugin.uninstall_plan()
         self.assertTrue(plan['remove_marketplace'], list(data))
         with patch.object(plugin, 'codex_command', return_value=self.native):

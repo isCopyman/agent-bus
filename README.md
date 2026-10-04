@@ -360,6 +360,11 @@ does not uninstall the executable, delete bus data, or stop the daemon. Global
 Codex uninstall also removes the owned plugin/marketplace and exactly its
 `hooks.state` trust keys, preserving other trust entries and configuration comments.
 Plugin recovery copies live under `CODEX_HOME/agent-bus-setup-backups/`.
+Unchanged plugin setup creates no new copy or reinstall. After successful setup
+or removal, only the latest recognized plugin backup is retained; older owned
+copies are permanently removed and listed in `removed_backups`. Unknown/manual
+content and linked paths are preserved. Failed setup retains recovery copies
+until a later successful operation; copy any snapshot elsewhere to retain it.
 Custom skill roots can be selected with `--skill-path`; only directories
 named `agent-bus` with recognizable generated skill content are eligible.
 
@@ -432,6 +437,8 @@ The context explicitly calls it **a peer message via agent-bus, not from the
 user**. There are no attachments or titles in the injection.
 Priority-only probes bypass the ordinary five-second hint throttle, so the next
 tool/prompt hook can notice an interrupt without repeating ordinary hints.
+Successfully submitted priority items are excluded from subsequent new-ID hints,
+without ACKing them or suppressing new normal mail or the timed reminder staircase.
 An eligible hook can submit priority immediately. Queue becomes eligible 30 seconds
 after max(message creation, binding creation), regardless of recent activity.
 Successful HTTP priority sends signal the worker; the 30-second scan remains a

@@ -169,6 +169,28 @@ class HookNotifyTests(unittest.TestCase):
             conn.execute('DELETE FROM urgent_deliveries')  # Compare all other facts unchanged.
         self.assertEqual(self.snapshot(), before)
 
+    def test_priority_success_does_not_repeat_as_new_id_hint_or_hide_normal_mail(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE contacts SET harness='codex' WHERE id=1")
+            conn.execute("UPDATE inbox_items SET urgent=1 WHERE id=20")
+        self.assertIn('PRIORITY message #20', self.call().stdout)
+        self.expire()
+        normal = self.call().stdout
+        self.assertIn('1 unread inbox items', normal)
+        self.assertIn('@mention in r1', normal)
+        self.assertNotIn('DM from u2', normal)
+        self.expire()
+        self.assertEqual(self.call().stdout, '')
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            self.assertIsNone(conn.execute('SELECT acked_at FROM inbox_items WHERE id=20').fetchone()[0])
+
+    def test_failed_and_uncertain_priority_still_get_new_id_hint(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE inbox_items SET urgent=1 WHERE id IN (20,21)")
+            conn.executemany('INSERT INTO urgent_deliveries VALUES(?,?,?,?,?)',
+                             [(20, 'queue', 1000, 'failed', 0), (21, 'queue', 1000, 'uncertain', 0)])
+        self.assertIn('2 unread inbox items', self.call().stdout)
+
     def test_remote_shorthand_ack_uses_submission_evidence_without_consuming_other_mail(self):
         self.server.max_request_bytes = 1024 * 1024
         self.server.command_timeout = 10

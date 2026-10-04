@@ -6,6 +6,7 @@ TOML edits preserve unrelated keys/comments. Backups are kept for recovery.
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -129,6 +130,68 @@ def _backup(path, directory, label):
     return target
 
 
+def _desired_files(root):
+    plugin = root / 'plugins' / PLUGIN
+    return {
+        plugin / '.codex-plugin' / 'plugin.json': {
+            'name': PLUGIN, 'version': VERSION, 'description': 'AgentBus hooks (skills remain shared)'},
+        plugin / 'hooks' / 'hooks.json': {'hooks': {
+            event: [{'hooks': [{'type': 'command', 'command': command_text,
+                               'timeout': 2 if event in ('PostToolUse', 'UserPromptSubmit') else 15}]}]
+            for event, command_text in CLAUDE_HOOK.items()}},
+        _catalog(root): {'name': MARKETPLACE, 'plugins': [
+            {'name': PLUGIN, 'source': {'source': 'local', 'path': './plugins/' + PLUGIN}}]},
+    }
+
+
+def _matches_files(files):
+    for path, expected in files.items():
+        _safe(path)
+        if not path.is_file():
+            return False
+        try:
+            if json.loads(path.read_text(encoding='utf-8')) != expected:
+                return False
+        except (ValueError, UnicodeError):
+            return False
+    return True
+
+
+def _prune_backups(codex_home, keep=None):
+    """Only validated direct UUID children of our backup root may be removed."""
+    base = (codex_home / 'agent-bus-setup-backups').absolute()
+    _safe(base)
+    if not base.exists():
+        return None, []
+    if keep is not None:
+        _safe(keep)
+        if keep.resolve().parent != base.resolve() or not keep.is_dir():
+            raise ValueError('latest backup is outside owned directory or missing')
+    allowed = {'config.toml', 'source', 'cache', 'failed-source', 'failed-cache', 'removed-source'}
+    candidates = []
+    for path in base.iterdir():
+        if not re.fullmatch('[0-9a-f]{32}', path.name) or not path.is_dir():
+            continue
+        _safe(path)
+        if path.resolve().parent != base.resolve():
+            raise ValueError('backup path escaped owned directory')
+        children = list(path.iterdir())
+        if not children or any(child.name not in allowed for child in children):
+            continue  # Unknown/manual content is never removed.
+        for child in path.rglob('*'):
+            _safe(child)
+            if not child.resolve().is_relative_to(base.resolve()):
+                raise ValueError('backup content escaped owned directory')
+        candidates.append(path)
+    keep = keep or (max(candidates, key=lambda path: path.stat().st_mtime_ns) if candidates else None)
+    removed = []
+    for path in candidates:
+        if path != keep:
+            shutil.rmtree(path)
+            removed.append(str(path))
+    return str(keep) if keep else None, removed
+
+
 def _restore_owned_config(config, previous):
     current = _read_config(config)
     for table, key in (('plugins', PLUGIN_ID), ('marketplaces', MARKETPLACE)):
@@ -172,22 +235,26 @@ def install(args):
                 updated, count = remove_hooks(json.loads(raw))
                 if count:
                     old_hooks.append((path, raw, json.dumps(updated, ensure_ascii=False, indent=2) + '\n'))
+        desired = _desired_files(root)
+        cache = codex_home / 'plugins' / 'cache' / MARKETPLACE / PLUGIN
+        plugin_root = root / 'plugins' / PLUGIN
+        cached = {cache / VERSION / path.relative_to(plugin_root): content
+                  for path, content in desired.items() if path.is_relative_to(plugin_root)}
+        enabled = previous.get('plugins', {}).get(PLUGIN_ID, {}).get('enabled') is True
+        if registered and enabled and not old_hooks and _matches_files(desired) and _matches_files(cached):
+            kept, removed = _prune_backups(codex_home)
+            return {'ok': True, 'scope': 'global', 'plugin': PLUGIN_ID, 'unchanged': True,
+                    'backup': kept, 'removed_backups': removed, 'migrated_hooks': [],
+                    'note': 'plugin configuration unchanged; no new backup or installation; trust unchanged'}
         backup = codex_home / 'agent-bus-setup-backups' / uuid.uuid4().hex
+        _safe(backup)
         backup.mkdir(parents=True)
         _backup(config, backup, 'config.toml')
         source_backup = _backup(root, backup, 'source')
-        cache = codex_home / 'plugins' / 'cache' / MARKETPLACE / PLUGIN
         cache_backup = _backup(cache, backup, 'cache')
         ready = True
-        plugin = root / 'plugins' / PLUGIN
-        manifest = {'name': PLUGIN, 'version': VERSION, 'description': 'AgentBus hooks (skills remain shared)'}
-        _write(plugin / '.codex-plugin' / 'plugin.json', json.dumps(manifest, indent=2) + '\n')
-        _write(plugin / 'hooks' / 'hooks.json', json.dumps({'hooks': {
-            event: [{'hooks': [{'type': 'command', 'command': command_text,
-                               'timeout': 2 if event in ('PostToolUse', 'UserPromptSubmit') else 15}]}]
-            for event, command_text in CLAUDE_HOOK.items()}}, indent=2) + '\n')
-        _write(_catalog(root), json.dumps({'name': MARKETPLACE, 'plugins': [
-            {'name': PLUGIN, 'source': {'source': 'local', 'path': './plugins/' + PLUGIN}}]}, indent=2) + '\n')
+        for path, content in desired.items():
+            _write(path, json.dumps(content, indent=2) + '\n')
         _run(command, ['plugin', 'marketplace', 'add', str(root)], codex_home)
         _run(command, ['plugin', 'add', PLUGIN_ID], codex_home)
         for path, raw, updated in old_hooks:
@@ -197,7 +264,10 @@ def install(args):
             _safe(legacy_backup)
             shutil.copy2(path, legacy_backup)  # Keep one latest legacy migration backup.
             _write(path, updated)
-        return {'ok': True, 'scope': 'global', 'plugin': PLUGIN_ID, 'backup': str(backup),
+        # Cleanup failure must not roll back an otherwise successful install.
+        ready = False
+        kept, removed = _prune_backups(codex_home, backup)
+        return {'ok': True, 'scope': 'global', 'plugin': PLUGIN_ID, 'backup': kept, 'removed_backups': removed,
                 'migrated_hooks': [str(path) for path, _, _ in old_hooks],
                 'note': 'review /hooks and trust once; installation does not grant trust; skills remain shared'}
     except (OSError, ValueError, TypeError) as exc:
@@ -249,6 +319,7 @@ def uninstall(plan):
     command = _preflight(codex_home)  # No files removed if unavailable.
     config = codex_home / 'config.toml'
     backup = codex_home / 'agent-bus-setup-backups' / uuid.uuid4().hex
+    _safe(backup)
     backup.mkdir(parents=True)
     _backup(config, backup, 'config.toml')
     _backup(root, backup, 'source')
@@ -267,7 +338,8 @@ def uninstall(plan):
             _write(config, tomlkit.dumps(data))
         if root.exists():
             os.replace(root, backup / 'removed-source')
-        return {'ok': True, 'backup': str(backup), 'plugin': PLUGIN_ID}
+        kept, removed = _prune_backups(codex_home, backup)
+        return {'ok': True, 'backup': kept, 'removed_backups': removed, 'plugin': PLUGIN_ID}
     except (OSError, ValueError) as exc:
         return {'ok': False, 'error': 'codex-plugin-uninstall-incomplete', 'detail': str(exc),
                 'backup': str(backup), 'hint': 'retry is safe; prior config/source/cache are backed up'}

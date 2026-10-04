@@ -39,7 +39,9 @@ def peek(conn, request, *, waiting=()):
         return out
     predicate = ("to_contact=? AND id>? AND kind IN ('dm','mention') "
                  "AND acked_at IS NULL AND abandoned_at IS NULL "
-                 "AND (lease_until IS NULL OR lease_until<=?)")
+                 "AND (lease_until IS NULL OR lease_until<=?) "
+                 "AND NOT EXISTS (SELECT 1 FROM urgent_deliveries d "
+                 "WHERE d.item_id=inbox_items.id AND d.outcome='ok')")
     params = (actor["contact_id"], after, time.time())
     row = conn.execute("SELECT COUNT(*) AS n,MAX(id) AS newest FROM inbox_items WHERE " + predicate, params).fetchone()
     out.update(count=row["n"], after=row["newest"] or after)
