@@ -54,7 +54,13 @@ def binding_matches(conn, supplied, active_only=True):
         "b.released_at,b.release_reason,c.* FROM contact_bindings b "
         "JOIN contacts c ON c.id=b.contact_id " + where + " ORDER BY b.id DESC"
     ).fetchall()
-    return [row for row in rows if session_matches(row["credential"], supplied)]
+    # Explicit re-enrollment retains historical bindings. Only the newest
+    # generation of each exact credential participates in authentication;
+    # distinct credentials still participate in prefix ambiguity checks.
+    latest = {}
+    for row in rows:
+        latest.setdefault(row["credential"], row)
+    return [row for row in latest.values() if session_matches(row["credential"], supplied)]
 
 
 def actor_error(conn, args):
@@ -73,7 +79,8 @@ def actor_error(conn, args):
         return None
     if all_matches:
         return {"ok": False, "error": "session-released",
-                "detail": "this session binding was released; use the current session or an authorized claim"}
+                "detail": "this session binding was released; use a new current session to claim, "
+                          "or explicitly authorized `whoami --reenroll --user-approved` for a fresh contact"}
     return {"ok": False, "error": "not-enrolled",
             "hint": "run `bus whoami --session <current-session-id>` first"}
 
@@ -107,6 +114,10 @@ def _default_name(args):
 
 def enroll(conn, args, desired_name=None, kind="agent"):
     supplied = session_arg(args)
+    reenroll = getattr(args, "reenroll", False)
+    if reenroll and not getattr(args, "user_approved", False):
+        return None, {"ok": False, "error": "reenroll-authorization-required",
+                      "hint": "obtain explicit user permission, then pass --user-approved"}
     if not supplied or len(supplied) < MIN_SESSION_PREFIX:
         return None, {"ok": False, "error": "session-required",
                       "detail": f"--session must contain at least {MIN_SESSION_PREFIX} characters"}
@@ -118,10 +129,15 @@ def enroll(conn, args, desired_name=None, kind="agent"):
     if len(all_matches) > 1:
         conn.rollback()
         return None, {"ok": False, "error": "session-ambiguous"}
-    if all_matches:
+    previous = all_matches[0] if all_matches else None
+    if previous and not reenroll:
         conn.rollback()
         return None, {"ok": False, "error": "session-released",
-                      "hint": "use an authorized claim to recover the old contact"}
+                      "hint": "use a new session to claim, or authorized whoami --reenroll for a fresh contact"}
+    if previous and supplied != previous["credential"]:
+        conn.rollback()
+        return None, {"ok": False, "error": "full-session-required",
+                      "hint": "re-enrollment requires the exact full runtime session ID, not a prefix"}
     title = getattr(args, "client_session_title", None)
     if title:
         try:
@@ -155,6 +171,11 @@ def enroll(conn, args, desired_name=None, kind="agent"):
     binding = conn.execute(
         "INSERT INTO contact_bindings(credential,contact_id,bound_at) VALUES(?,?,?)",
         (supplied, contact_id, t))
+    if previous:
+        conn.execute(
+            "INSERT INTO claim_audit(contact_id,at,old_binding_id,new_binding_id,method) "
+            "VALUES(?,?,?,?,?)",
+            (contact_id, t, previous["binding_id"], binding.lastrowid, "reenroll_user_approved"))
     if title:
         _record_title(conn, contact_id, title, t)
     conn.commit()
@@ -221,9 +242,13 @@ def _refresh_metadata(conn, row, args):
 
 
 def cmd_whoami(conn, args):
+    if getattr(args, "reenroll", False) and not getattr(args, "user_approved", False):
+        return {"ok": False, "error": "reenroll-authorization-required",
+                "hint": "obtain explicit user permission, then pass --user-approved"}
     row, error = require_contact(conn, args)
     enrolled = False
-    if error and error.get("error") == "not-enrolled":
+    if error and (error.get("error") == "not-enrolled" or
+                  (error.get("error") == "session-released" and getattr(args, "reenroll", False))):
         row, error = enroll(conn, args, getattr(args, "name", None),
                             "human" if getattr(args, "human", False) else "agent")
         enrolled = error is None
@@ -492,6 +517,8 @@ def contact_is_empty(conn, contact_id):
          (contact_id, contact_id)),
         ("SELECT 1 FROM room_members WHERE contact_id=? LIMIT 1", (contact_id,)),
         ("SELECT 1 FROM room_posts WHERE from_contact=? LIMIT 1", (contact_id,)),
+        # A recovered contact is not a disposable enrollment placeholder.
+        ("SELECT 1 FROM claim_audit WHERE contact_id=? LIMIT 1", (contact_id,)),
     ]
     return all(conn.execute(sql, params).fetchone() is None for sql, params in checks)
 

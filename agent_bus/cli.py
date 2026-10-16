@@ -104,6 +104,10 @@ Run `bus COMMAND --help` for command-specific options.""")
 
     who = sub.add_parser("whoami", parents=[common])
     who.add_argument("--name")
+    who.add_argument("--reenroll", action="store_true",
+                     help="create a fresh contact for this released full session ID; preserves old history")
+    who.add_argument("--user-approved", action="store_true",
+                     help="confirm explicit user authorization for --reenroll")
     rename = sub.add_parser("name", parents=[common])
     rename.add_argument("new_name")
     contacts = sub.add_parser("contacts", parents=[common])

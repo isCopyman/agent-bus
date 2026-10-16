@@ -284,6 +284,21 @@ proof), changes only the binding, requeues unACKed leases, and preserves the
 contact inbox, memberships, read cursors, and debts. The old session then gets
 `session-released`.
 
+If the **same runtime session** was already retired/ejected/replaced but the
+user explicitly wants it to register afresh, use:
+
+```bash
+bus whoami --session <exact-full-current-session-id> --reenroll --user-approved --name <name>
+```
+
+This creates a **new contact**, not a takeover or revival of the old contact.
+Old messages, memberships, debts and released bindings remain with the old
+contact; an audit record links the binding generations. The exact full session
+credential and explicit user permission are required. Normal `whoami` still
+rejects a released credential. Retrying after success returns the same active
+contact instead of creating another one. To recover the old inbox instead,
+use `claim` from a different, unreleased current session.
+
 Plain retire refuses pending or ACKed reply-required work. `--force` abandons
 those requests and notifies their senders. Admin eject is likewise preview-first
 and should be confirmed only after direct user authorization.

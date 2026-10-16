@@ -1427,6 +1427,17 @@ def test_remote_roundtrip(tmp):
                "--body", "single-message output")
         check("remote text supports single-message recv shape",
               "single-message output" in remote_text())
+        old = remote("whoami", "--session", "reenroll-http-session", "--name", "old-http")
+        remote("retire", "--session", "reenroll-http-session")
+        denied = remote("whoami", "--session", "reenroll-http-session", "--reenroll", expect=2)
+        check("HTTP re-enrollment requires explicit approval",
+              denied["error"] == "reenroll-authorization-required")
+        new = remote("whoami", "--session", "reenroll-http-session", "--reenroll",
+                     "--user-approved", "--name", "new-http")
+        repeat = remote("whoami", "--session", "reenroll-http-session")
+        check("HTTP re-enrollment creates a fresh stable contact",
+              new["enrolled"] and new["contact"] != old["contact"]
+              and repeat["contact"] == new["contact"] and not repeat["enrolled"])
     finally:
         server.terminate()
         try:
